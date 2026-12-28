@@ -4,6 +4,7 @@ campaign, which goes back to draft so its first emails wait in the Outbox."""
 
 import asyncio
 import json
+import sqlite3
 
 import pytest
 from fastapi.testclient import TestClient
@@ -310,3 +311,67 @@ def test_an_agent_starts_and_reads_a_hunt_through_mcp(env, monkeypatch):
     started, got = run(call())
     assert started["success"] and started["wanted"] == 2
     assert got["report"]["found"] == 2
+
+
+# ── why nobody was found ──
+
+def test_every_company_left_out_has_a_reason_in_the_report_and_the_log(state, caplog):
+    cid = run(_campaign(state))
+    brain = FakeBrain(fit_no={"agencia.es"})
+    scout = FakeScout({"clínicas dentales Madrid": ["agencia.es", "guess.es", "nocontact.es",
+                                                    "doctoralia.es"]},
+                      {"guess.es": ("ana@guess.es", "guess")})
+    caplog.set_level("INFO", logger="sellbird.agents.prospect_hunt")
+    report = run(ProspectHunt(brain, state, scout, rounds=2).run(
+        cid, count=2, language="Español", country="España", description=""))
+
+    why = {r["domain"]: (r["by"], r["why"]) for r in report.rejected}
+    assert why["agencia.es"] == ("fit", "no encaja")
+    assert why["guess.es"][0] == "contact" and "verified" in why["guess.es"][1]
+    skipped = {s["domain"]: s["why"] for s in report.skipped}
+    assert "never-email" in skipped["nocontact.es"] and "company site" in skipped["doctoralia.es"]
+    assert skipped["clínicas dentales Valencia"] == "the search returned nothing"
+    assert "agencia.es" in caplog.text and "doctoralia.es" in caplog.text
+    with sqlite3.connect(state.db_path) as db:
+        logged = db.execute(
+            "SELECT details_json FROM actions WHERE action_type = 'prospects_search'").fetchone()
+    assert "agencia.es" in logged[0] and "ana@" not in logged[0]
+
+
+def test_the_country_takes_a_list_and_any_one_of_them_counts(state):
+    cid = run(_campaign(state))
+    brain = FakeBrain()
+    scout = FakeScout({"clínicas dentales Madrid": ["dentalsol.es"]}, {})
+    run(ProspectHunt(brain, state, scout).run(
+        cid, count=1, language="Español", country="España, México; Colombia", description=""))
+    for task in ("plan", "judge_fit", "judge_market"):
+        prompt = next(p for t, p in brain.prompts if t == task)
+        assert "any one of: España, México, Colombia" in prompt, task
+
+
+def test_verdicts_wrapped_in_an_object_still_count(state):
+    class Wrapped(FakeBrain):
+        async def think_json(self, prompt, **kw):
+            out = await super().think_json(prompt, **kw)
+            return out if kw.get("task") == "plan" else {"companies": out}
+
+    cid = run(_campaign(state))
+    scout = FakeScout({"clínicas dentales Madrid": ["dentalsol.es"]}, {})
+    report = run(ProspectHunt(Wrapped(), state, scout).run(
+        cid, count=1, language="Español", country="España", description=""))
+    assert report.found == 1
+
+
+def test_judges_read_the_page_when_a_site_has_no_description(state):
+    class Bare(FakeScout):
+        async def _scrape_company_info(self, d):
+            return {"name": "Sol", "description": "", "website": f"https://{d}",
+                    "_homepage_html": "<html><script>x()</script><body><h1>Implantes en Sevilla</h1>"
+                                      "</body></html>"}
+
+    cid = run(_campaign(state))
+    brain = FakeBrain()
+    run(ProspectHunt(brain, state, Bare({"clínicas dentales Madrid": ["dentalsol.es"]}, {})).run(
+        cid, count=1, language="Español", country="España", description=""))
+    judge = next(p for t, p in brain.prompts if t == "judge_fit")
+    assert "Implantes en Sevilla" in judge and "x()" not in judge

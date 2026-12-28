@@ -622,7 +622,8 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
         """Find `count` (1-50) new prospects for one draft or active campaign, in the
         background: a planner writes searches for that country and language and the
         description, and two judges must both accept each company (fit with the
-        campaign; country and language). One verified person per company joins the
+        campaign; country and language). `country` may list several, comma
+        separated: a company in any one of them counts. One verified person per company joins the
         campaign, never someone already in People or on the never-email list. Their
         first emails wait in the Outbox for the user to approve; nothing is sent.
         Refused while autopilot is on. Check progress with prospects_find_status."""

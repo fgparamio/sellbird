@@ -14,6 +14,11 @@ minor versions can still change behaviour.
   full, and is signed with your name, role and website (its limit is now 90
   words, links aside). Persona, product and writer settings apply on the next
   cycle, without a restart. A postal address that is only a number is called out.
+- **Find prospects says why.** The campaign's card lists every company left
+  out and the reason (and the log and Activity keep it). The country field
+  takes several ("España, México"): a company in any one counts. A site with no
+  description is judged on its page text, and a judge answer wrapped in an
+  object is no longer read as "no verdict".
 - **No more silent skips.** Someone with no first email shows why on their page
   (for example, a colleague already replied), and the log says it once.
 

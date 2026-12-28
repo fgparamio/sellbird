@@ -3252,7 +3252,15 @@ function campaignFindLine(c) {
     brain: ' The AI did not answer; try again later.', failed: ' The search failed.'}[r.stopped] || '';
   return '<p class="ask" style="margin:8px 0 0">Last search: ' + (r.found || 0) + ' of ' + (r.wanted || 0) +
     ' found from ' + (r.checked || 0) + ' companies' + ((r.rejected || []).length ? ', ' + r.rejected.length + ' rejected by the judges' : '') +
-    '.' + why + (r.found ? ' Their first emails are in Waiting for you.' : '') + '</p>';
+    '.' + why + (r.found ? ' Their first emails are in Waiting for you.' : '') + '</p>' + findLeftOut(r);
+}
+
+// Every company the search left out, and why.
+function findLeftOut(r) {
+  const out = (r.rejected || []).concat(r.skipped || []);
+  if (!out.length) return '';
+  return '<details class="muted" style="margin:4px 0 0"><summary>Why ' + out.length + ' were left out</summary><ul>' +
+    out.map(x => '<li><b>' + escHtml(x.domain) + '</b>: ' + escHtml(x.why) + '</li>').join('') + '</ul></details>';
 }
 
 function openFind(i) {

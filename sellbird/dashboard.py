@@ -3612,7 +3612,8 @@ async def find_prospects(campaign_id: str, request: Request):
                        "approval. Switch sending to approval first.")
     ask = {"count": count,
            "language": str(data.get("language") or "").strip()[:40],
-           "country": str(data.get("country") or "").strip()[:60],
+           "country": (", ".join(map(str, data["country"])) if isinstance(data.get("country"), list)
+                       else str(data.get("country") or "")).strip()[:300],
            "description": str(data.get("description") or "").strip()[:600]}
     hunt = _make_hunt()
     _hunt.clear()

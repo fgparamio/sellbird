@@ -14,13 +14,15 @@ import logging
 import re
 from collections import Counter
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from sellbird.brain import Brain
 from sellbird.config import EmailRulesError, SellbirdConfig, compliance_of, load_email_rules
 from sellbird.email_style import (
     BREAKUP_MAX_WORDS, FIRST_EMAIL_MAX_WORDS, FOLLOW_UP_MAX_WORDS,
-    style_problems, tidy, with_sign_off,
+    strip_sign_off, style_problems, tidy, with_sign_off,
 )
+from sellbird.gate import MAX_LINKS
 from sellbird.humanize import humanize, humanizer_enabled
 from sellbird.integrations.mail_provider import NATIVE_PROVIDERS
 from sellbird.models.campaign import Campaign, EmailStep
@@ -89,11 +91,12 @@ LEGACY_BATCH_CAP = 50
 
 # The built-in "how" lines each prompt ends with: email 1 is an observation
 # and a question, with no pitch. Operator email rules replace exactly these.
-PERSONAL_SHAPE = f"""- 60 words at most, and aim for 30-50. Every word you cut raises the reply rate.
+PERSONAL_SHAPE = f"""- {FIRST_EMAIL_MAX_WORDS} words at most, links aside. Every word you cut raises the reply rate.
 - One specific finding from the FACTS, what it likely costs them in one plain
-  sentence, then YOUR OFFER below as the one question. Don't name the product.
+  sentence, who you are (see INTRODUCE YOURSELF), then YOUR OFFER below as the
+  one question.
 - Write the actual text (no merge variables: you know their name/company).
-- No sign-off and no name at the end: Sellbird adds the sender's first name.
+- No sign-off and no name at the end: Sellbird signs with your name, role and website.
 - Subject: lowercase, 2-5 words."""
 DEFAULT_SEQUENCE_LENGTH = 3
 
@@ -111,7 +114,8 @@ def sequence_shape(length: int = DEFAULT_SEQUENCE_LENGTH) -> str:
     last one closes the loop in a sentence or two."""
     lines = [
         "- Email 1: One specific finding about them, what it costs them, then YOUR OFFER below as\n"
-        f"  the one question. {FIRST_EMAIL_MAX_WORDS} words at most, aim for 30-50. Don't name the product."]
+        f"  the one question. Say who you are (see INTRODUCE YOURSELF). {FIRST_EMAIL_MAX_WORDS} words at most,\n"
+        "  links aside."]
     for step in range(2, length + 1):
         when = "3 days later" if step == 2 else f"{follow_up_delay(step)} days after that"
         if step == length and length >= 3:
@@ -177,6 +181,53 @@ def offer_block(config) -> str:
             "it says so, and never promise anything else.")
 
 
+# Never the site to sign with: a video is something to watch, not who you are.
+_VIDEO_HOSTS = ("youtube.com", "youtu.be", "vimeo.com", "loom.com")
+_URL_IN_CONFIG = re.compile(r"https?://[^\s<>\"'\u00ab\u00bb]+", re.IGNORECASE)
+
+
+def product_links(config) -> list[str]:
+    """The links your product config carries (offer.entry first, then the
+    description, pricing and benefits), at most as many as the send gate allows."""
+    product = getattr(config, "product", None)
+    texts = [getattr(getattr(product, "offer", None), "entry", ""),
+             getattr(product, "description", ""), getattr(product, "pricing", ""),
+             *(getattr(product, "key_benefits", None) or [])]
+    found = [u.rstrip(".,;:)]}!?") for t in texts for u in _URL_IN_CONFIG.findall(str(t or ""))]
+    return list(dict.fromkeys(found))[:MAX_LINKS]
+
+
+def website(config) -> str:
+    """Your website, to sign with: the site a product link is on, else the
+    first channels.email.link_domains, "" when neither names one."""
+    for link in product_links(config):
+        host = (urlsplit(link).hostname or "").removeprefix("www.")
+        if host and not any(host == v or host.endswith("." + v) for v in _VIDEO_HOSTS):
+            return f"https://{host}"
+    email = getattr(getattr(config, "channels", None), "email", None)
+    domains = [d for d in (getattr(email, "link_domains", None) or []) if d not in _VIDEO_HOSTS]
+    return f"https://{domains[0]}" if domains else ""
+
+
+def introduction_block(config) -> str:
+    """What the built-in email 1 must carry: who is writing, and the links."""
+    persona, product = config.persona, config.product
+    text = (
+        "\n\nINTRODUCE YOURSELF AND SHOW IT (email 1 only; this replaces any rule above\n"
+        "about not naming the product, no links or no sign-off):\n"
+        f"- Say who you are in one line: {persona.name}, {getattr(persona, 'role', '')}, and in the same\n"
+        f"  line what {product.name} is. Someone who never heard of you must understand it.\n"
+        "- Spell the language you write in correctly: in Spanish keep every accent and\n"
+        "  \u00f1, and open questions with \u00bf.")
+    links = product_links(config)
+    if links:
+        text += (
+            "\n- Write these links in full, in this email, each on its own line after a few\n"
+            "  words saying what it is. Never say you have a video or a page and ask if they\n"
+            "  want it: the link is right there.\n" + "\n".join(f"  {u}" for u in links))
+    return text
+
+
 def footer_rule(config, rules: str) -> str:
     """What the prompt says about the lines Sellbird adds when it sends.
 
@@ -224,14 +275,22 @@ class Writer:
 
         # Load foundational skills for this agent
         self.skills = self.brain.load_skills_for_agent("writer")
-        # The offer can change in the dashboard while Sellbird runs: use the
-        # one saved now, not the one read at startup. A hosted workspace's
+        # The persona, product, offer and writer settings can change while
+        # Sellbird runs: use the ones saved now, not those read at startup. A hosted workspace's
         # config comes from its own store, never a file, so it's left alone.
         from sellbird.workspace_home import current_home
         if not current_home().hosted:
             try:
                 from sellbird.config import load_config
-                self.config.product.offer = load_config().product.offer
+                source = getattr(self.config, "_source_path", None)
+                fresh = load_config(source)
+                if source:
+                    # Changed in place: the other agents share this config.
+                    self.config.persona = fresh.persona
+                    self.config.product = fresh.product
+                    self.config.writer = fresh.writer
+                else:
+                    self.config.product.offer = fresh.product.offer
             except Exception:
                 pass
         try:
@@ -627,7 +686,7 @@ class Writer:
         prompt += await self._feedback_block([prospect.id])
         rules = getattr(self, "email_rules", "")
         prompt += offer_block(self.config)
-        prompt += operator_rules_block(rules)
+        prompt += operator_rules_block(rules) or introduction_block(self.config)
         if rules:
             shape = (
                 "- Follow the OPERATOR'S EMAIL RULES above for this first email: its length,\n"
@@ -734,7 +793,7 @@ Pricing: {self.config.product.pricing}"""
         prompt += await self._feedback_block([])
         rules = getattr(self, "email_rules", "")
         prompt += offer_block(self.config)
-        prompt += operator_rules_block(rules)
+        prompt += operator_rules_block(rules) or introduction_block(self.config)
         if rules:
             shape = (
                 "- Email 1 is the first touch" + (
@@ -816,18 +875,22 @@ Return ONLY a JSON array of {length} item{"" if length == 1 else "s"} (no markdo
         def finish(d: dict) -> dict:
             body = tidy(str(d.get("body") or ""))
             if shape:
-                body = with_sign_off(body, self.config.persona.name)
+                body = self._first_email(body) if step <= 1 else \
+                    with_sign_off(body, self.config.persona.name)
             return {**d, "subject": tidy(str(d.get("subject") or "")), "body": body}
 
         def problems(d: dict) -> list[str]:
             return style_problems(d["subject"], d["body"], kind="cold", step=step,
                                   names=names, shape=shape, last=last)
 
-        draft = finish(draft)
-        found = problems(draft)
+        finished = finish(draft)
+        found = problems(finished)
         if not found:
-            return draft
-        rewrite = await self._rewrite_to_rules(draft, found, step, shape)
+            return finished
+        # The model rewrites what it wrote, never the links or the sign-off.
+        rewrite = await self._rewrite_to_rules(
+            {**draft, "subject": finished["subject"], "body": tidy(str(draft.get("body") or ""))},
+            found, step, shape)
         if rewrite is not None:
             rewrite = finish(rewrite)
             found = problems(rewrite)
@@ -837,15 +900,27 @@ Return ONLY a JSON array of {length} item{"" if length == 1 else "s"} (no markdo
                        + "; ".join(found))
         return None
 
+    def _first_email(self, body: str) -> str:
+        """Email 1 with what it must carry whatever the model did: every product
+        link, and a sign-off with your name, role and website."""
+        persona = self.config.persona
+        name, role = (persona.name or "").strip(), (getattr(persona, "role", "") or "").strip()
+        site = website(self.config)
+        body = strip_sign_off(body, name, extra=(role, site, site.removeprefix("https://")))
+        missing = [u for u in product_links(self.config) if u not in body]
+        if missing:
+            body += "\n\n" + "\n".join(missing)
+        # The send gate counts http links: past its limit the site goes bare.
+        if site and len(_URL_IN_CONFIG.findall(body)) >= MAX_LINKS:
+            site = site.removeprefix("https://")
+        signature = "\n".join(x for x in (name, role, site) if x)
+        return f"{body}\n\n{signature}" if signature else body
+
     async def _rewrite_to_rules(self, draft: dict, found: list[str], step: int,
                                 shape: bool) -> dict | None:
         """One model call that fixes exactly what ``style_problems`` found."""
-        body = draft["body"]
-        if shape:
-            # The sign-off is Sellbird's; the model never sees or writes it.
-            first = (self.config.persona.name or "").strip().split(" ")[0]
-            if first and body.endswith("\n\n" + first):
-                body = body[: -len(first) - 2].rstrip()
+        # The sign-off is Sellbird's; the model never sees or writes it.
+        body = strip_sign_off(draft["body"], self.config.persona.name) if shape else draft["body"]
         payload = {"subject": draft["subject"], "body": body}
         problems = "\n".join(f"- It {p}." for p in found)
         prompt = f"""This cold email (email {step} of a sequence) breaks Sellbird's writing rules:

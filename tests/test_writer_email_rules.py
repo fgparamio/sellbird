@@ -178,7 +178,7 @@ async def test_without_rules_the_prompts_keep_the_built_in_shape(state):
     personal = await personal_prompt(state)
     sequence = await sequence_prompt(state)
     assert "OPERATOR'S EMAIL RULES" not in personal + sequence
-    assert "- 60 words at most, and aim for 30-50." in personal
+    assert "- 90 words at most, links aside." in personal
     assert "YOUR OFFER" in personal and "YOUR OFFER" in sequence
     assert "Email 3: 4 days after that. Close the loop" in sequence
     assert "Sellbird adds the sender's first name" in personal + sequence

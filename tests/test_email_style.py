@@ -127,7 +127,7 @@ async def test_writer_rewrites_a_draft_once_and_keeps_the_fix():
     brain = FixingBrain([{"subject": "missed calls", "body": CLEAN}])
     draft = {"subject": "missed calls", "body": "Sam, slow callbacks — who answers after 5?"}
     out = await _writer(brain)._keep_to_rules(draft, step=1)
-    assert out == {"subject": "missed calls", "body": CLEAN + "\n\nAlex"}
+    assert out == {"subject": "missed calls", "body": CLEAN + "\n\nAlex Kim"}
     assert "uses a dash between words" in brain.prompts[0]
 
 
@@ -144,7 +144,7 @@ async def test_writer_needs_no_call_for_a_clean_draft():
     brain = FixingBrain([])
     out = await _writer(brain)._keep_to_rules(
         {"subject": "missed calls", "body": CLEAN + "\n\nBest,\nAlex"}, step=1)
-    assert out["body"] == CLEAN + "\n\nAlex" and brain.prompts == []
+    assert out["body"] == CLEAN + "\n\nAlex Kim" and brain.prompts == []
 
 
 @pytest.mark.asyncio

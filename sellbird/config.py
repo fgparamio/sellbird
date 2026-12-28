@@ -639,8 +639,14 @@ def compliance_notice(config) -> str:
                        "address, PO box or virtual mailbox)")
     if not compliance.opt_out_line.strip():
         missing.append("a way to opt out (compliance.opt_out_line)")
+    address = compliance.postal_address.strip()
+    bare = ""
+    if address and not any(c.isalpha() for c in address):
+        # It is printed as it is under every email: a lone postcode reads as a stray number.
+        bare = (f"compliance.postal_address is only \"{address}\", and that is what every cold "
+                "email shows under it. Write the whole address: street or PO box, city, country.")
     if not missing:
-        return ""
+        return bare
     return (
         "Cold emails will go out without " + " or ".join(missing) + ". US law "
         "(CAN-SPAM) requires both in every cold email. Set them in sellbird.yaml "

@@ -359,6 +359,7 @@
          then run it. Nothing is called until you press the button.</p>
     </div>
   </div>
+  <div id="discover-unfinished"></div>
   <div id="discover-profile"></div>
 
   <div class="subhead">Source</div>
@@ -379,12 +380,12 @@
         </select>
       </div>
       <div class="form-group" style="flex:2">
-        <label class="form-label" for="disc-cities">Cities</label>
-        <input class="form-input" id="disc-cities" placeholder="From your ICP, or override: Denver, CO; Boulder, CO">
+        <label class="form-label" for="disc-cities">Cities (optional)</label>
+        <input class="form-input" id="disc-cities" placeholder="Leave empty to use your ICP's places" title="Separate several with a semicolon: Denver, CO; Boulder, CO">
       </div>
       <div class="form-group">
-        <label class="form-label" for="disc-limit">Results per query</label>
-        <input class="form-input" id="disc-limit" type="number" value="100" min="1" max="1000">
+        <label class="form-label" for="disc-count">How many companies do you want?</label>
+        <input class="form-input" id="disc-count" type="number" value="50" min="1" max="2000">
       </div>
       <div class="form-group">
         <label class="form-label" for="disc-depth">Search depth</label>
@@ -485,9 +486,9 @@
     <div class="modal-head" style="padding-left:0;padding-right:0"><div><h3 id="find-dialog-title">Find prospects</h3>
       <div class="sub" id="find-campaign"></div></div></div>
     <label>How many first emails <input id="fd-count" class="form-input" type="number" min="1" max="50" value="10" required></label>
-    <label>Language <input id="fd-language" class="form-input" list="fd-languages" maxlength="40" placeholder="Español" required></label>
+    <label>Language <input id="fd-language" class="form-input" list="fd-languages" maxlength="40" placeholder="Choose or type a language" required></label>
     <datalist id="fd-languages"><option>Español</option><option>English</option><option>Português</option><option>Français</option><option>Deutsch</option><option>Italiano</option></datalist>
-    <label>Country <input id="fd-country" class="form-input" list="fd-countries" maxlength="60" placeholder="España" required></label>
+    <label>Country <input id="fd-country" class="form-input" list="fd-countries" maxlength="60" placeholder="Choose or type a country" required></label>
     <datalist id="fd-countries"><option>España</option><option>México</option><option>Argentina</option><option>Colombia</option><option>Chile</option><option>Perú</option><option>United States</option><option>United Kingdom</option><option>Portugal</option><option>Brasil</option><option>France</option><option>Deutschland</option><option>Italia</option></datalist>
     <label>What the companies are like <textarea id="fd-description" class="form-input" rows="4" maxlength="600" placeholder="e.g. Dental clinics with several chairs that still book by phone"></textarea></label>
     <p class="ask" style="margin:0">A planner writes the searches, and two judges check every company on their own: one for fit with this campaign, one for country and language. Only companies both accept are used, one verified person each. Their first emails wait in Waiting for you; nothing is sent.</p>

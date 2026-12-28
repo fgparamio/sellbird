@@ -890,7 +890,7 @@ details[open] > summary::before { rotate: 45deg; }
 textarea.form-input { height: auto; padding: 10px 12px; line-height: 1.45; }
 select.form-input { padding-right: 8px; }
 .form-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.form-input::placeholder { color: var(--text-3); }
+.form-input::placeholder { color: var(--text-3); font-style: italic; opacity: .7; } /* never mistaken for a value */
 .form-row { display: flex; gap: var(--sp-3); align-items: flex-end; flex-wrap: wrap; }
 .form-row .form-group { flex: 1; min-width: 140px; }
 @container app (max-width: 640px) { .form-input { font-size: 16px; } }

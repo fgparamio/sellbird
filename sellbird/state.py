@@ -3187,6 +3187,39 @@ class StateManager:
             )
             await db.commit()
 
+    async def save_run_progress(self, run_id: str, params: dict, cost_usd: float):
+        async with self._connect() as db:
+            await db.execute("UPDATE runs SET params_json = ?, cost_usd = ? WHERE id = ?",
+                             (json.dumps(params), float(cost_usd), run_id))
+            await db.commit()
+
+    async def set_run_status(self, run_id: str, status: str, error: str = ""):
+        """Re-label a run without losing what it recorded."""
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE runs SET status = ?, error = COALESCE(NULLIF(?, ''), error), "
+                "ended_at = COALESCE(ended_at, CURRENT_TIMESTAMP) WHERE id = ?",
+                (status, error[:500], run_id))
+            await db.commit()
+
+    async def latest_run(self, stage: str) -> dict | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM runs WHERE stage = ? ORDER BY started_at DESC, rowid DESC "
+                "LIMIT 1", (stage,)
+            ) as cursor:
+                row = await cursor.fetchone()
+        return dict(row) if row else None
+
+    async def last_observed_at(self, run_id: str) -> str:
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT MAX(observed_at) FROM observations WHERE run_id = ?", (run_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+        return (row[0] if row else "") or ""
+
     async def sweep_stale_runs(self, older_than_hours: int = 6) -> int:
         """A killed collector can't close its own run — never trust it to."""
         async with self._connect() as db:

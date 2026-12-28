@@ -9,6 +9,13 @@ minor versions can still change behaviour.
 
 ### Fixed
 
+- **Claude web search is no longer stopped by the dollar cap.** It uses your
+  plan's quota, so the cap only warns; paid providers keep a hard stop. Each
+  run lists what each search cost and found.
+- **Commands typed by hand use the background service's brain settings**
+  (macOS LaunchAgent for the same folder) when your shell and `.env` set no
+  Anthropic endpoint or key, and say where they came from.
+- **Placeholders no longer look like values** (Cities, Language, Country).
 - **Follow-ups can be approved per campaign.** A campaign with follow-ups
   waiting shows **Approve follow-ups (N)**, apart from **Approve campaign (N)**,
   even after all its first emails went out
@@ -25,6 +32,14 @@ minor versions can still change behaviour.
 
 ### Added
 
+- **Say how many companies you want.** Find businesses asks «How many
+  companies do you want?» (`sellbird discover --count N`), sets the results
+  per query from it and stops once found. It replaces «Results per query» in
+  the dashboard.
+- **Resume a stopped search.** A search that stopped says why and how far it
+  got, and runs only what was left (`sellbird discover --resume`,
+  `POST /api/discover/resume`). A run row left at «running» by a killed
+  process is closed by the next search.
 - **Send to risky addresses** is a switch under Set up, Limits and rules; off
   by default, and only you can turn it on.
 - The Risky section says what verified, risky and bad mean, and how many of

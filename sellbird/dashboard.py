@@ -4246,36 +4246,46 @@ _discovery_kind = "discover"   # or "profile": reading sites has no stop switch
 
 
 def _discovery_queries(body: dict, config):
-    from sellbird.collectors.discover import build_queries, preset_problem
+    from sellbird.collectors.discover import PROVIDERS, build_queries, preset_problem, spread
 
     preset = str(body.get("preset") or "")
     problem = preset_problem(preset, str(body.get("provider") or ""), config=config)
     if problem:
         raise ValueError(problem)
     cities = [c.strip() for c in (body.get("cities") or []) if c.strip()] or None
-    return build_queries(
+    queries = build_queries(
         config, cities=cities,
         depth=int(body.get("depth") or 30),
         limit=int(body.get("limit") or 100),
         preset=preset,
     )
+    companies = int(body.get("companies") or 0)
+    if companies > 0:
+        provider = PROVIDERS.get(str(body.get("provider") or ""))
+        queries = spread(queries, companies, getattr(provider, "max_per_query", 100))
+    return queries
 
 
 @app.get("/api/discover/providers")
 async def get_discovery_providers():
     """What each source does, what it costs, and whether it's ready to use."""
     try:
-        from sellbird.collectors.discover import DEFAULT_PROVIDER, provider_menu
+        from sellbird.collectors.discover import (
+            DEFAULT_PROVIDER, provider_menu, unfinished_run,
+        )
         from sellbird.config import load_env
 
         state = _state()
         await state.init_db()
+        running = bool(_discovery_task and not _discovery_task.done())
+        left = None if running else await unfinished_run(state)
         return {
+            "unfinished": left and {k: v for k, v in left.items() if k != "plan"},
             "providers": provider_menu(load_env().model_dump()),
             "default": DEFAULT_PROVIDER,
             "selected": await state.get_setting("discovery_provider") or DEFAULT_PROVIDER,
             "paused": await state.get_setting("discovery_paused"),
-            "running": bool(_discovery_task and not _discovery_task.done()),
+            "running": running,
             "running_kind": _discovery_kind,
             "unprofiled": await state.count_companies_needing_profile(),
             "last_report": _discovery_report,
@@ -4302,10 +4312,16 @@ async def estimate_discovery(request: Request):
             queries = _discovery_queries(body, load_config())
         except ValueError as e:
             return JSONResponse({"error": str(e)}, status_code=400)
+        companies = int(body.get("companies") or 0)
+        per_query = queries[0].limit if queries else 0
         return {
             "provider": provider,
             "queries": [q.keyword() for q in queries],
             "query_count": len(queries),
+            "companies": companies,
+            "per_query": per_query,
+            "reachable": min(companies, per_query * len(queries)),
+            "quota": PROVIDERS[provider].quota_only,
             "estimated_cost": round(estimate_cost(provider, queries), 4),
             "free": PROVIDERS[provider].estimate(queries) == 0,
         }
@@ -4320,15 +4336,12 @@ async def start_discovery(request: Request):
     Discovery takes minutes, not milliseconds — holding the request open
     would just time out. Progress shows up in the run log.
     """
-    global _discovery_task, _discovery_report
-
     if _discovery_task and not _discovery_task.done():
         return JSONResponse({"success": False, "message": "a run is already going"},
                             status_code=409)
     try:
         from sellbird.collectors.discover import PROVIDERS
         from sellbird.config import load_config
-        from sellbird.pipeline import run_prospecting
 
         body = await request.json()
         provider = body.get("provider") or ""
@@ -4344,33 +4357,68 @@ async def start_discovery(request: Request):
             return JSONResponse({"success": False, "message": str(e)}, status_code=400)
         max_spend = float(body.get("max_spend") or 1.0)
 
+        await _launch_discovery(config, provider, queries, max_spend,
+                                target=int(body.get("companies") or 0))
+        return {"success": True, "queries": len(queries)}
+    except Exception as e:
+        return JSONResponse({"success": False, "message": str(e)}, status_code=500)
+
+
+async def _launch_discovery(config, provider, queries, max_spend, *, target=0, resume_of=""):
+    global _discovery_task, _discovery_report, _discovery_kind
+    from sellbird.pipeline import run_prospecting
+
+    state = _state()
+    await state.init_db()
+    await state.set_setting("discovery_provider", provider)
+    await state.set_setting("discovery_paused", "")
+    _discovery_kind = "discover"
+
+    async def _go():
+        global _discovery_report
+        try:
+            # Discovery chains straight into profiling: reading the sites
+            # is free, and it is what makes the results worth anything.
+            result = await run_prospecting(state, config, provider, queries,
+                                           max_spend=max_spend, target=target,
+                                           resume_of=resume_of)
+            _discovery_report = {
+                **(result.discover or {}),
+                "profiled_companies": result.profiled_companies,
+                "profile_observations": result.profile_observations,
+                "errors": result.errors,
+            }
+        except Exception as exc:
+            logger.exception("discovery run failed")
+            _discovery_report = {"errors": [str(exc)], "stopped": "failed"}
+
+    _discovery_report = None
+    _discovery_task = asyncio.create_task(_go())
+
+
+@app.post("/api/discover/resume")
+async def resume_discovery(request: Request):
+    """Run what an unfinished search had left."""
+    if _discovery_task and not _discovery_task.done():
+        return JSONResponse({"success": False, "message": "a run is already going"},
+                            status_code=409)
+    try:
+        from sellbird.collectors.discover import (
+            remaining_queries, remaining_target, unfinished_run,
+        )
+        from sellbird.config import load_config
+
+        body = await request.json()
         state = _state()
         await state.init_db()
-        await state.set_setting("discovery_provider", provider)
-        await state.set_setting("discovery_paused", "")
-
-        global _discovery_kind
-        _discovery_kind = "discover"
-
-        async def _go():
-            global _discovery_report
-            try:
-                # Discovery chains straight into profiling: reading the sites
-                # is free, and it is what makes the results worth anything.
-                result = await run_prospecting(state, config, provider, queries,
-                                               max_spend=max_spend)
-                _discovery_report = {
-                    **(result.discover or {}),
-                    "profiled_companies": result.profiled_companies,
-                    "profile_observations": result.profile_observations,
-                    "errors": result.errors,
-                }
-            except Exception as exc:
-                logger.exception("discovery run failed")
-                _discovery_report = {"errors": [str(exc)], "stopped": "failed"}
-
-        _discovery_report = None
-        _discovery_task = asyncio.create_task(_go())
+        left = await unfinished_run(state)
+        if not left or not left["resumable"]:
+            return JSONResponse({"success": False, "message": "there is no search to resume"},
+                                status_code=409)
+        queries = remaining_queries(left)
+        await _launch_discovery(load_config(), left["provider"], queries,
+                                float(body.get("max_spend") or 1.0),
+                                target=remaining_target(left), resume_of=left["run_id"])
         return {"success": True, "queries": len(queries)}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
@@ -4529,7 +4577,16 @@ async def get_live_status():
     cost = float(await _first(
         "SELECT COALESCE(SUM(cost_usd), 0) AS c FROM runs", key="c") or 0)
 
+    from sellbird.collectors.discover import STOPPED_BY_USER, unfinished_run
+
     running, stopped = [], []
+    state = _state()
+    left = await unfinished_run(state) if DB_PATH.exists() else None
+    if left and left["why"] != STOPPED_BY_USER:
+        stopped.append({"stage": "discover", "provider": left["provider"],
+                        "elapsed_min": 0, "eta_min": None})
+    else:
+        left = None
     for run in await query_db(
             "SELECT * FROM runs WHERE status = 'running' ORDER BY started_at"):
         started = _parse_ts(run.get("started_at"))
@@ -4540,7 +4597,10 @@ async def get_live_status():
         item = {"stage": run.get("stage"), "provider": run.get("provider"),
                 "elapsed_min": round(elapsed / 60, 1), "eta_min": None}
         if last and (now - last).total_seconds() > STALE_RUN_SECONDS:
-            stopped.append(item)
+            # Discovery is reported above; elsewhere a newer run supersedes.
+            newest = await state.latest_run(run.get("stage"))
+            if run.get("stage") != "discover" and newest["id"] == run["id"]:
+                stopped.append(item)
             continue
         if run.get("stage") == "profile" and started:
             done_in_run = await _scalar(
@@ -4602,6 +4662,11 @@ async def get_live_status():
         next_up = "Wait. Sellbird is working. This page updates by itself."
     elif finding_emails:
         next_up = "Wait. Emails are being found."
+    elif left:
+        progress = f" {left['done']} of {left['total']} searches done." if left["total"] else ""
+        again = "Resume it." if left["resumable"] else "Run it again."
+        next_up, next_tab = (f"A search stopped before finishing: {left['why']}.{progress} {again}",
+                             "discover")
     elif stopped:
         next_up, next_tab = "A job stopped before finishing. Run it again.", "discover"
     elif sellbird_sends and awaiting_review:

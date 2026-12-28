@@ -21,14 +21,15 @@ already learned.
 """
 
 import asyncio
+import json
 import time
 import base64
 import logging
 import math
 import re
 from html import unescape
-from dataclasses import dataclass, field, replace
-from datetime import date, timedelta
+from dataclasses import asdict, dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 import httpx
@@ -523,6 +524,11 @@ class DiscoveryProvider:
     stop_reason: str = ""
     complete: bool = True
     remaining_budget: float = math.inf
+    # True when a run spends a subscription's quota, not money: the dollar cap
+    # then only warns. Real-money providers keep it as a hard stop.
+    quota_only: bool = False
+    # The most results one query can be asked for.
+    max_per_query: int = 100
 
 
 class DataForSEOListings(DiscoveryProvider):
@@ -1504,6 +1510,8 @@ class ClaudeWebSearch(DiscoveryProvider):
 
     PER_CALL = 0.08
     MAX_ITEMS = 20
+    quota_only = True
+    max_per_query = MAX_ITEMS
 
     def missing_keys(self, env: dict) -> list[str]:
         from sellbird import claude_runtime
@@ -1541,7 +1549,8 @@ class ClaudeWebSearch(DiscoveryProvider):
         text = str(data.get("result") or "")
         if data.get("is_error"):
             # Usage limits and auth problems end the run with Claude's words.
-            raise ProviderExhausted(f"Claude: {text[:200]}")
+            from sellbird.service_env import model_hint
+            raise ProviderExhausted(f"Claude: {text[:200]}{model_hint()}")
         found = self.parse(text, query)
         # A domain Claude got wrong is no company at all: keep only real ones.
         real = await asyncio.gather(*(self.resolves(b.domain) for b in found))
@@ -1662,6 +1671,8 @@ class DiscoveryReport:
     run_id: str = ""
     errors: list[str] = field(default_factory=list)
     stopped: str = ""
+    per_query: list[dict] = field(default_factory=list)   # {query, cost, found}
+    warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -1677,6 +1688,7 @@ class DiscoveryReport:
             "observations": self.observations,
             "run_id": self.run_id, "errors": self.errors,
             "stopped": self.stopped,
+            "per_query": self.per_query, "warnings": self.warnings,
         }
 
 
@@ -1827,6 +1839,84 @@ def estimate_cost(provider_key: str, queries: list[DiscoveryQuery]) -> float:
     return provider.estimate(queries) if provider else 0.0
 
 
+def spread(queries: list[DiscoveryQuery], companies: int,
+           max_per: int = 100) -> list[DiscoveryQuery]:
+    """Results to ask of each query to end up with ``companies``: half as many
+    again, since directories and already-known names are filtered out."""
+    if not queries:
+        return queries
+    per = min(max_per, max(1, math.ceil(companies * 1.5 / len(queries))))
+    return [replace(q, limit=per) for q in queries]
+
+
+# ── Where a run got to ────────────────────────────────────────────────
+# A run row carries its plan and how far it got, so one that stopped (or whose
+# process was killed, which never closes its row) can say why and resume.
+
+# A run saves its place before and after each query; silent this long, it's gone.
+DEAD_RUN_SECONDS = 900
+STOPPED_BY_USER = "paused"
+DIED = ("the program running it ended before it finished (closed, restarted, "
+        "or the computer slept or rebooted)")
+
+
+def _age_seconds(stamp: str) -> float:
+    try:
+        then = datetime.fromisoformat(str(stamp)).replace(tzinfo=None)
+    except ValueError:
+        return math.inf
+    return (datetime.now(timezone.utc).replace(tzinfo=None) - then).total_seconds()
+
+
+def _progress(run: dict) -> dict:
+    try:
+        data = json.loads(run.get("params_json") or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+async def _is_dead(state, run: dict) -> bool:
+    beat = _progress(run).get("beat") or await state.last_observed_at(run["id"]) \
+        or run.get("started_at")
+    return _age_seconds(beat) > DEAD_RUN_SECONDS
+
+
+async def close_dead_runs(state) -> None:
+    """Close discovery rows left at "running" by a process that is gone."""
+    for run in await state.get_runs(limit=100):
+        if run["stage"] == "discover" and run["status"] == "running" \
+                and await _is_dead(state, run):
+            await state.set_run_status(run["id"], "interrupted", DIED)
+
+
+async def unfinished_run(state) -> dict | None:
+    """The latest discovery run, when it did not get through its queries.
+    A newer run supersedes an older one."""
+    run = await state.latest_run("discover")
+    if not run or run["status"] in ("completed", "resumed"):
+        return None
+    if run["status"] == "running" and not await _is_dead(state, run):
+        return None
+    progress = _progress(run)
+    plan, done = progress.get("plan") or [], int(progress.get("done") or 0)
+    return {
+        "run_id": run["id"], "provider": run["provider"],
+        "why": run.get("error") or DIED, "started_at": run.get("started_at"),
+        "done": done, "total": len(plan), "resumable": done < len(plan),
+        "plan": plan, "target": int(progress.get("target") or 0),
+        "found": int(progress.get("new") or 0),
+    }
+
+
+def remaining_queries(run: dict) -> list[DiscoveryQuery]:
+    return [DiscoveryQuery(**q) for q in run["plan"][run["done"]:]]
+
+
+def remaining_target(run: dict) -> int:
+    return max(1, run["target"] - run["found"]) if run["target"] else 0
+
+
 async def run_discovery(
     state,
     config,
@@ -1834,12 +1924,17 @@ async def run_discovery(
     queries: list[DiscoveryQuery] | None = None,
     max_spend: float = 1.0,
     dry_run: bool = False,
+    target: int = 0,
+    resume_of: str = "",
 ) -> DiscoveryReport:
     """Discover businesses and record what was learned about them.
 
     ``dry_run`` estimates and returns without calling anything. Run it first,
     every time: the first small trial is what exposes the data-quality
     problems that would otherwise poison every market you scale to.
+
+    ``target`` stops the run once that many new companies are found.
+    ``resume_of`` is the unfinished run whose remaining ``queries`` these are.
     """
     from sellbird.config import live_do_not_contact, load_env
     from sellbird.gate import do_not_contact_domain_match
@@ -1868,7 +1963,11 @@ async def run_discovery(
         report.stopped = "not configured"
         return report
 
-    if report.estimated_cost > max_spend:
+    over_cap = (f"the ${max_spend:.2f} cap is only a warning for {provider.label}: it uses "
+                "your plan's quota and charges no money, so the run goes on")
+    if report.estimated_cost > max_spend and provider.quota_only:
+        report.warnings.append(f"estimated ${report.estimated_cost:.2f}: {over_cap}")
+    elif report.estimated_cost > max_spend:
         report.errors.append(
             f"estimated ${report.estimated_cost:.2f} exceeds the ${max_spend:.2f} "
             f"cap. Raise the cap or run fewer queries")
@@ -1884,10 +1983,17 @@ async def run_discovery(
         report.stopped = "no confirmed signals"
         return report
 
-    report.run_id = await state.start_run(
-        "discover", provider=provider_key,
-        params={"queries": len(queries), "estimate": report.estimated_cost},
-    )
+    await close_dead_runs(state)
+    progress = {"queries": len(queries), "estimate": report.estimated_cost,
+                "plan": [asdict(q) for q in queries], "target": target, "done": 0, "new": 0}
+    report.run_id = await state.start_run("discover", provider=provider_key, params=progress)
+    if resume_of:
+        await state.set_run_status(resume_of, "resumed")
+
+    async def save():
+        progress["new"] = report.new_companies
+        progress["beat"] = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+        await state.save_run_progress(report.run_id, progress, report.actual_cost)
 
     # Resolved once per run, not per result: the list may live in a file, and
     # re-reading it a few hundred times would turn a config lookup into I/O
@@ -1908,9 +2014,16 @@ async def run_discovery(
                 if await state.get_setting("discovery_paused"):
                     report.stopped = "paused"
                     break
-                if report.actual_cost > max_spend:
-                    report.stopped = "budget reached"
+                if target and report.new_companies >= target:
+                    report.stopped = "target reached"
                     break
+                if report.actual_cost > max_spend:
+                    if not provider.quota_only:
+                        report.stopped = "budget reached"
+                        break
+                    if not report.warnings:
+                        report.warnings.append(f"spent about ${report.actual_cost:.2f}: {over_cap}")
+                await save()
                 if i and provider.key == "osm":
                     await asyncio.sleep(OpenStreetMap.MIN_INTERVAL)
 
@@ -1919,7 +2032,8 @@ async def run_discovery(
                     provider.last_cost = 0.0
                     provider.last_error = provider.stop_reason = ""
                     provider.complete = True
-                    provider.remaining_budget = max(0.0, max_spend - report.actual_cost)
+                    provider.remaining_budget = math.inf if provider.quota_only \
+                        else max(0.0, max_spend - report.actual_cost)
                     found = await provider.fetch(client, env, query)
                     report.queries_succeeded += 1
                 except ProviderExhausted as e:
@@ -1932,6 +2046,9 @@ async def run_discovery(
                     logger.warning("discover: %s failed on %r: %s",
                                    provider_key, query.keyword(), e)
                     report.errors.append(f"{query.keyword()}: {e}")
+                    progress["done"] = i + 1
+                    report.per_query.append({"query": query.keyword(),
+                                             "cost": round(provider.last_cost, 4), "found": 0})
                     continue
                 finally:
                     report.actual_cost += provider.last_cost
@@ -1939,6 +2056,9 @@ async def run_discovery(
                 if provider.last_error:
                     report.errors.append(f"{query.keyword()}: {provider.last_error}")
                 report.found += len(found)
+                report.per_query.append({"query": query.keyword(),
+                                         "cost": round(provider.last_cost, 4),
+                                         "found": len(found)})
                 batch = []
                 for biz in found:
                     if query.preset == "hiring" and biz.domain and not is_junk(biz.domain):
@@ -2021,16 +2141,27 @@ async def run_discovery(
                 if provider.stop_reason:
                     report.stopped = provider.stop_reason
                     break
+                progress["done"] = i + 1
+                await save()
 
-        await state.finish_run(report.run_id, status="completed",
+        await save()
+        unfinished = progress["done"] < len(queries) and report.stopped != "target reached"
+        await state.finish_run(report.run_id, status="stopped" if unfinished else "completed",
                                records=report.new_companies + report.known_companies,
-                               cost_usd=report.actual_cost)
+                               cost_usd=report.actual_cost,
+                               error=report.stopped if unfinished else "")
     except Exception as e:
         logger.exception("discover run failed")
         report.errors.append(str(e))
         await state.finish_run(report.run_id, status="failed",
                                records=report.new_companies,
                                cost_usd=report.actual_cost, error=str(e))
+    except BaseException:
+        # Ctrl-C or the program closing: keep the place, then let it through.
+        await state.finish_run(report.run_id, status="interrupted",
+                               records=report.new_companies, cost_usd=report.actual_cost,
+                               error="it was interrupted (Ctrl-C, or the program was closed)")
+        raise
     return report
 
 

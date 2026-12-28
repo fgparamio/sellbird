@@ -5636,7 +5636,8 @@ function personHtml(d) {
         '<p class="w-f">A yes is recorded under Set up, Texting and consent.</p></div>' +
       '<h2>Stage history</h2><div class="w">' + (meetings + history || none('Nothing yet', 'They were found and have not moved since.')) + '</div></section>' +
     '<section class="sec"><h2>Emails and replies</h2><div class="w pad"><div class="thread">' +
-      (thread || '<p class="muted">Nothing has been written to them yet.</p>') + '</div></div>' +
+      (thread || '<p class="muted">' + (d.why_no_email ? 'No email: ' + escHtml(d.why_no_email) + '.' :
+        'Nothing has been written to them yet.') + '</p>') + '</div></div>' +
       (texts ? '<h2>Texts</h2><div class="w pad"><div class="thread">' + texts + '</div></div>' : '') +
       (p.personalization_notes ? '<h2>What Sellbird found</h2><div class="w pad"><p class="notes">' + escHtml(p.personalization_notes) + '</p></div>' : '') +
     '</section></div>';

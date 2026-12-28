@@ -12,6 +12,7 @@ design). Every draft still passes the deterministic pre-send gate.
 import json
 import logging
 import re
+from collections import Counter
 from datetime import datetime, timezone
 
 from sellbird.brain import Brain
@@ -23,7 +24,7 @@ from sellbird.email_style import (
 from sellbird.humanize import humanize, humanizer_enabled
 from sellbird.integrations.mail_provider import NATIVE_PROVIDERS
 from sellbird.models.campaign import Campaign, EmailStep
-from sellbird.state import WRITABLE_EMAIL_STATUSES, StateManager
+from sellbird.state import WRITE_SKIP_KEY, StateManager
 from sellbird.sending_mode import sync_sending_mode
 from sellbird.site_facts import site_facts
 from sellbird.startups import startup_facts
@@ -252,45 +253,22 @@ class Writer:
             logger.info("Writer: No new prospects to write for.")
             return
 
-        # Only write for prospects we can actually deliver to. Guessed and
-        # invalid addresses are skipped so we don't spend Claude calls (or
-        # sending reputation) on mail that will bounce.
-        prospects_with_email = [
-            p for p in new_prospects
-            if p.email and (p.email_status or "guess") in WRITABLE_EMAIL_STATUSES
-        ]
-        # Someone at their company already replied: no cold email to write.
-        prospects_with_email = [
-            p for p in prospects_with_email
-            if not await self.state.colleague_who_replied(p.id)
-        ]
-        # A role address (info@, hola@) waits while a named person at the same
-        # company can be written to: the decision maker, not whoever reads the inbox.
-        prospects_with_email = [
-            p for p in prospects_with_email
-            if not (p.is_role_address and await self.state.named_colleague_to_write(p.id))
-        ]
-        if not prospects_with_email:
-            logger.info(
-                "Writer: No prospects with deliverable (verified/risky) emails yet."
-            )
-            return
-
-        # channels.email.min_write_score: a prospect scored below it stays
-        # 'new' and is never written for. 0 (the default) keeps everyone.
+        # Only write for people a cold email can go to (see
+        # StateManager.why_not_written); everyone else gets a reason on their
+        # page instead of silence.
         min_score = self._min_write_score()
-        if min_score > 0:
-            kept = [p for p in prospects_with_email if (p.score or 0) >= min_score]
-            skipped = len(prospects_with_email) - len(kept)
-            if skipped:
-                logger.info(
-                    f"Writer: Skipping {skipped} prospect(s) scored below "
-                    f"channels.email.min_write_score ({min_score})."
-                )
-            prospects_with_email = kept
-            if not prospects_with_email:
-                logger.info("Writer: No prospects at or above the minimum score.")
-                return
+        prospects_with_email, skipped = [], {}
+        for p in new_prospects:
+            reason = await self.state.why_not_written(p.id, min_score, notes=False)
+            if reason:
+                skipped[p.id] = reason
+            else:
+                prospects_with_email.append(p)
+                await self.state.delete_setting(WRITE_SKIP_KEY + p.id)
+        await self._note_skips(skipped)
+        if not prospects_with_email:
+            logger.info("Writer: No prospects to write for.")
+            return
 
         # writer.require_tip: no draft for a prospect with nothing concrete to
         # build its tip on. Parked as "no_tip" rather than left "new", which
@@ -375,6 +353,23 @@ class Writer:
                 f"{len(sequence)} emails for {len(prospects)} prospects."
             )
 
+    async def _note_skips(self, skipped: dict[str, str]):
+        """Keep each person's reason for having no first email, and log the new
+        ones once (not every cycle). No addresses go to the log."""
+        new = {}
+        for prospect_id, reason in skipped.items():
+            if await self.state.get_setting(WRITE_SKIP_KEY + prospect_id) != reason:
+                await self.state.set_setting(WRITE_SKIP_KEY + prospect_id, reason)
+                new[prospect_id] = reason
+        if not new:
+            return
+        counts = Counter(new.values())
+        for reason, n in counts.items():
+            join = " " if reason.startswith("scored") else ": "
+            logger.info(f"Writer: Skipping {n} prospect(s){join}{reason}.")
+        await self.state.log_action(action_type="write_skip", agent="writer",
+                                    details={"reasons": dict(counts), "prospect_ids": list(new)})
+
     def _min_write_score(self) -> int:
         """channels.email.min_write_score, or 0 when the config has none."""
         email = getattr(getattr(self.config, "channels", None), "email", None)
@@ -418,7 +413,7 @@ class Writer:
         cycle, so after MAX_WRITE_ATTEMPTS it moves to 'write_failed': visible
         in status and the dashboard, and out of the way of prospecting.
         """
-        given_up = []
+        given_up, noted = [], {}
         for p in prospects:
             key = WRITE_ATTEMPTS_KEY + p.id
             try:
@@ -431,6 +426,9 @@ class Writer:
                 given_up.append(p.email)
             else:
                 await self.state.set_setting(key, str(attempts))
+                noted[p.id] = (f"the model returned no usable emails "
+                               f"(attempt {attempts} of {MAX_WRITE_ATTEMPTS})")
+        await self._note_skips(noted)
         if given_up:
             await self.state.log_action(
                 action_type="write_failed",
@@ -453,6 +451,7 @@ class Writer:
         """
         if await self.state.campaign_status(campaign_id) == "paused":
             logger.info("Writer: that campaign is paused; no new drafts for it.")
+            await self._note_skips({p.id: "its campaign is paused" for p in prospects})
             return
         await sync_sending_mode(self.config, self.state)
         require_approval = getattr(
@@ -462,15 +461,18 @@ class Writer:
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         provider = self.config.channels.email.provider
 
-        pending = []
+        pending, failed = [], {}
         for prospect in prospects:
             try:
                 draft = await self._write_personal_email(prospect)
             except Exception as e:
-                logger.warning(f"Writer: personal draft failed for {prospect.email}: {e}")
+                logger.warning(f"Writer: personal draft failed for prospect {prospect.id}: {e}")
+                failed[prospect.id] = "the model call for its first email failed"
                 continue
             if draft:
                 pending.append((prospect, draft))
+            else:
+                failed[prospect.id] = "the model returned no usable first email"
 
         # One Humanizer pass over the whole batch before anything is staged.
         polished = await humanize(
@@ -482,6 +484,7 @@ class Writer:
         for (prospect, _), draft in zip(pending, polished):
             draft = await self._keep_to_rules(draft, step=1, names=_names(prospect))
             if draft is None:
+                failed[prospect.id] = "its first email broke the writing rules, even rewritten"
                 continue
             item_id = await self.state.add_outbox_item(
                 prospect_id=prospect.id,
@@ -498,6 +501,7 @@ class Writer:
             if item_id:
                 drafted += 1
 
+        await self._note_skips(failed)
         if drafted:
             logger.info(
                 f"Writer: drafted {drafted} personalized first email(s) "

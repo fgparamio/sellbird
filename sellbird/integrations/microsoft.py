@@ -17,7 +17,8 @@ Setup (one-time):
    https://myaccount.microsoft.com → Apps.
 
 Sellbird never marks your mail read or moves it: it reads the last 7 days of
-the inbox and remembers what it has handled. Mail is sent as the signed-in
+the inbox (and, for non-delivery reports only, of Junk) and remembers what it
+has handled. Mail is sent as the signed-in
 mailbox, under its own display name.
 """
 
@@ -56,6 +57,8 @@ TOKEN_FILE = PROJECT_ROOT / "data" / "m365_token.json"
 GRAPH = "https://graph.microsoft.com/v1.0"
 GRAPH_HOST = "graph.microsoft.com"
 INBOX_MESSAGES = "/me/mailFolders/inbox/messages"
+JUNK_MESSAGES = "/me/mailFolders/junkemail/messages"
+JUNK_LIMIT = 100
 INBOX_MESSAGES_PATH = "/v1.0" + INBOX_MESSAGES
 # Graph writes the inbox in OData key form in its nextLink
 # (/me/mailFolders('inbox')/messages): the same listing, so both are accepted.
@@ -79,7 +82,7 @@ MAX_RETRY_AFTER_SECONDS = 10
 TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0)
 
 _SELECT = ",".join((
-    "id", "subject", "from", "body", "internetMessageId", "conversationId",
+    "id", "subject", "from", "sender", "body", "internetMessageId", "conversationId",
     "receivedDateTime", "internetMessageHeaders",
 ))
 
@@ -376,7 +379,7 @@ class MicrosoftProvider(MailProvider):
                     out.append(msg)
             next_link = data.get("@odata.nextLink")
             if next_link is None:
-                return out
+                return out + await self._junk_bounces(since, seen_ids)
             url = _checked_next_link(next_link)
             if url in seen_urls:
                 raise GraphError(f"inbox page {page}: @odata.nextLink repeats an earlier page")
@@ -384,6 +387,24 @@ class MicrosoftProvider(MailProvider):
         raise GraphError(
             f"inbox has more than {MAX_INBOX_PAGES} pages; refusing a partial read"
         )
+
+    async def _junk_bounces(self, since: datetime, seen_ids: set) -> list[InboundMessage]:
+        """Non-delivery reports that landed in Junk. Nothing else there is read.
+        A failure here is logged and doesn't hold sending: replies are in the inbox."""
+        try:
+            data = await self._request_url(
+                "GET", str(httpx.URL(f"{GRAPH}{JUNK_MESSAGES}", params={
+                    "$filter": f"receivedDateTime ge {since.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+                    "$orderby": "receivedDateTime desc",
+                    "$top": str(JUNK_LIMIT),
+                    "$select": _SELECT,
+                })), headers={"Prefer": 'outlook.body-content-type="text"'},
+            )
+            found = [self._parse_message(item) for item in data.get("value") or []]
+        except GraphError as e:
+            logger.warning(f"Microsoft: couldn't look for bounces in Junk: {e}")
+            return []
+        return [m for m in found if m and m.is_bounce and m.provider_id not in seen_ids]
 
     @staticmethod
     def _parse_message(item) -> InboundMessage | None:
@@ -408,7 +429,9 @@ class MicrosoftProvider(MailProvider):
         msg_id = text(item.get("id"), "id")
         if not msg_id:
             raise GraphError("malformed inbox message: no id")
-        sender = obj(obj(item.get("from"), "from").get("emailAddress"), "from.emailAddress")
+        # A report can carry only `sender`.
+        sender = obj(obj(item.get("from") or item.get("sender"), "from").get("emailAddress"),
+                     "from.emailAddress")
         from_email = text(sender.get("address"), "sender address").strip().lower()
         if not from_email:
             return None
@@ -432,7 +455,7 @@ class MicrosoftProvider(MailProvider):
             # The Graph id: what createReply needs to answer this message.
             thread_ref=msg_id,
             date=text(item.get("receivedDateTime"), "receivedDateTime"),
-            is_bounce=looks_like_bounce(from_email, subject),
+            is_bounce=looks_like_bounce(from_email, subject, headers),
             headers=headers,
         )
 

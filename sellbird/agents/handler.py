@@ -39,6 +39,7 @@ logger = logging.getLogger("sellbird.handler")
 
 KILL_SWITCH_KEY = "sending_paused"
 BOUNCE_COUNT_KEY = "bounce_count"
+_ADDRESS_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 # Kill switch only engages after this many sends (a tiny sample lies).
 MIN_SENDS_FOR_KILL_SWITCH = 10
 
@@ -1296,12 +1297,18 @@ class Handler:
         complete = True
         for msg in inbound:
             dedup_key = msg.provider_id or msg.message_id
-            if not dedup_key or await self.state.is_reply_processed(dedup_key):
+            if not dedup_key:
+                continue
+            seen = await self.state.is_reply_processed(dedup_key)
+            # Bounces keep their own mark, so one an earlier version read as an
+            # unknown sender and dropped is still recorded.
+            bounce_key = f"bounce:{dedup_key}" if msg.is_bounce else ""
+            if await self.state.is_reply_processed(bounce_key) if bounce_key else seen:
                 continue
             consumed = True
             try:
                 if msg.is_bounce:
-                    await self._handle_bounce(msg)
+                    await self._handle_bounce(msg, read_before=seen)
                 elif is_form_notification(msg.from_email, self.config) \
                         and await self.state.get_prospect_by_email(msg.from_email) is None \
                         and await self._take_form_lead(msg, mailbox_id):
@@ -1331,6 +1338,7 @@ class Handler:
             finally:
                 if consumed:
                     await self.state.mark_reply_processed(dedup_key)
+                    await self.state.mark_reply_processed(bounce_key)
 
         where = f" in {label}" if label else ""
         if handled:
@@ -1344,18 +1352,31 @@ class Handler:
             provider.confirm_read()
         return complete
 
-    async def _handle_bounce(self, msg):
-        """A bounce is a data bug AND a reputation threat. Fix both."""
+    async def _handle_bounce(self, msg, read_before: bool = False):
+        """A bounce is a data bug AND a reputation threat. Fix both.
+        ``read_before``: an earlier version already saw this message."""
         outbox_item = await self.state.find_outbox_by_message_id(msg.in_reply_to)
+        if not outbox_item:
+            # Exchange reports often carry no In-Reply-To: the recipient they
+            # name is what ties them to the email.
+            named = f"{msg.headers.get('x-failed-recipients', '')} {msg.subject} {msg.body}"
+            outbox_item = await self.state.find_sent_outbox_by_recipient(_ADDRESS_RE.findall(named))
         prospect = None
         if outbox_item:
             prospect = await self.state.get_prospect(outbox_item["prospect_id"])
 
+        if prospect and await self.state.is_suppressed(prospect.email) == "bounced":
+            return  # recorded and counted already
+        if not prospect and read_before:
+            return  # can't tell whether it was counted then
+
         if prospect:
+            # The source remembers it was a risky address: the status is about to change.
+            source = "bounce-risky" if prospect.email_status == "risky" else "bounce"
             await self.state.update_prospect_email(
                 prospect.id, prospect.email, "invalid"
             )
-            await self._suppress(prospect.email, "bounced", "bounce")
+            await self._suppress(prospect.email, "bounced", source)
             cancelled = await self.state.cancel_pending_outbox_for_prospect(
                 prospect.id, reason="bounced"
             )

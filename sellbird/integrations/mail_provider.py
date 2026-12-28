@@ -116,12 +116,19 @@ class InboundMessage:
     headers: dict = field(default_factory=dict)
 
 
-BOUNCE_SENDERS = ("mailer-daemon", "postmaster", "mail delivery subsystem")
+# "microsoftexchange…@" is who Exchange Online writes its non-delivery reports as.
+BOUNCE_SENDERS = ("mailer-daemon", "postmaster", "mail delivery subsystem", "microsoftexchange")
 BOUNCE_SUBJECTS = (
     "delivery status notification", "undeliverable", "returned mail",
     "delivery failure", "failure notice", "could not be delivered",
     "delivery incomplete", "address not found",
 )
+# Exchange reports in the mailbox's language. These only count at the start of
+# the subject: a person's reply can use the same words.
+BOUNCE_SUBJECT_STARTS = ("no se puede entregar", "no se pudo entregar", "no se ha podido entregar",
+                         "mensaje no entregado", "no entregado:")
+# The message may still arrive: not a bounce.
+DELAY_SUBJECTS = ("(delay)", "delivery delayed", "delayed:", "entrega retrasada", "entrega con retraso")
 
 
 # Where a reply starts quoting the email it answers. Clients wrap the
@@ -176,10 +183,16 @@ def strip_quoted_reply(body: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", kept)
 
 
-def looks_like_bounce(from_email: str, subject: str) -> bool:
+def looks_like_bounce(from_email: str, subject: str, headers: dict | None = None) -> bool:
+    """``headers`` (names lower-case): a delivery-status report is a bounce in
+    any language, from anyone."""
     f = (from_email or "").lower()
-    s = (subject or "").lower()
-    return any(m in f for m in BOUNCE_SENDERS) or any(m in s for m in BOUNCE_SUBJECTS)
+    s = (subject or "").lower().strip()
+    if any(m in s for m in DELAY_SUBJECTS):
+        return False
+    return (any(m in f for m in BOUNCE_SENDERS) or any(m in s for m in BOUNCE_SUBJECTS)
+            or s.startswith(BOUNCE_SUBJECT_STARTS)
+            or "report-type=delivery-status" in str((headers or {}).get("content-type", "")).lower())
 
 
 class MailProvider(ABC):

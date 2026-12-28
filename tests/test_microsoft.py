@@ -23,6 +23,7 @@ class Graph:
     def __init__(self):
         self.requests = []
         self.inbox = []
+        self.junk = []
         self.fail = {}          # (method, path suffix) -> status
         self.drafts = 0
         self.pages = {}         # inbox page number -> httpx.Response, or a dict
@@ -64,6 +65,8 @@ class Graph:
         if path in ("/v1.0/me/mailFolders/inbox/messages",
                     "/v1.0/me/mailFolders('inbox')/messages"):
             return self._inbox_page(request)
+        if path == "/v1.0/me/mailFolders/junkemail/messages":
+            return httpx.Response(200, json={"value": self.junk})
         return httpx.Response(404, json={"error": {"code": "notFound"}})
 
     def _inbox_page(self, request):

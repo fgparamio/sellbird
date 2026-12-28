@@ -90,6 +90,8 @@ async def run_prospecting(
     profile: bool = True,
     profile_limit: int = 200,
     dry_run: bool = False,
+    target: int = 0,
+    resume_of: str = "",
 ) -> PipelineReport:
     """Discover businesses, then read what their websites say about them.
 
@@ -103,7 +105,7 @@ async def run_prospecting(
 
     discovery = await run_discovery(
         state, config, provider or DEFAULT_PROVIDER, queries,
-        max_spend=max_spend, dry_run=dry_run,
+        max_spend=max_spend, dry_run=dry_run, target=target, resume_of=resume_of,
     )
     report.discover = discovery.as_dict()
     report.errors.extend(discovery.errors)

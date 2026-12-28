@@ -626,7 +626,8 @@ def cmd_discover(args):
     from sellbird.state import StateManager
     from sellbird.config import load_config, load_env
     from sellbird.collectors.discover import (
-        PROVIDERS, build_queries, preset_problem, provider_menu, run_discovery,
+        PROVIDERS, build_queries, preset_problem, provider_menu, remaining_queries,
+        remaining_target, run_discovery, spread, unfinished_run,
     )
 
     async def _discover():
@@ -646,6 +647,18 @@ def cmd_discover(args):
                     print(f"    Note: {m['caveat']}")
             print("\n  Run one with: sellbird discover --provider <key> --estimate\n")
             return
+
+        left = None
+        if getattr(args, "resume", False):
+            state = StateManager()
+            await state.init_db()
+            left = await unfinished_run(state)
+            if not left or not left["resumable"]:
+                print("\n  There is no search to resume.\n")
+                raise SystemExit(1)
+            args.provider = left["provider"]
+            print(f"\n  Resuming: {left['done']} of {left['total']} searches were done. "
+                  f"It stopped because {left['why']}.")
 
         if args.provider not in PROVIDERS:
             print(f"\n  Unknown provider {args.provider!r}. "
@@ -683,6 +696,12 @@ def cmd_discover(args):
             sys.exit(2)
         queries = build_queries(config, cities=cities,
                                 depth=args.depth, limit=args.limit, preset=preset)
+        target, resume_of = getattr(args, "count", 0), ""
+        if left:
+            queries, target = remaining_queries(left), remaining_target(left)
+            resume_of = left["run_id"]
+        elif target:
+            queries = spread(queries, target, provider.max_per_query)
 
         report = await run_discovery(state, config, args.provider, queries,
                                      max_spend=args.max_spend, dry_run=True)
@@ -692,8 +711,11 @@ def cmd_discover(args):
                   "   (no coordinates — add icp.geo_coordinates for radius search)"))
         if len(queries) > 8:
             print(f"    ... and {len(queries) - 8} more")
+        if target:
+            print(f"  Looking for {target} new companies, up to {queries[0].limit} per query")
+        cap = "warning only: your plan's quota, no money charged" if provider.quota_only else "cap"
         print(f"\n  Estimated cost: ${report.estimated_cost:.4f}"
-              f"   (cap: ${args.max_spend:.2f})")
+              f"   ({cap}: ${args.max_spend:.2f})")
 
         if args.estimate:
             print("\n  Estimate only. Re-run without --estimate to collect.\n")
@@ -705,6 +727,7 @@ def cmd_discover(args):
         result = await run_prospecting(
             state, config, args.provider, queries,
             max_spend=args.max_spend, profile=not args.no_profile,
+            target=target, resume_of=resume_of,
         )
         r = result.discover or {}
         ran = r.get("queries_ran", 0)
@@ -718,9 +741,15 @@ def cmd_discover(args):
         if r.get("excluded"):
             print(f"    {r['excluded']} skipped — on your do-not-contact list")
         print(f"    {r.get('observations', 0)} observations recorded")
+        for q in r.get("per_query") or []:
+            print(f"      ${q['cost']:.4f}  {q['found']} found  {q['query']}")
         print(f"    actual cost: ${r.get('actual_cost', 0):.4f}")
-        if r.get("stopped"):
-            print(f"    stopped early: {r['stopped']}")
+        for warning in r.get("warnings") or []:
+            print(f"    note: {warning}")
+        if r.get("stopped") == "target reached":
+            print(f"    stopped: {target} new companies found")
+        elif r.get("stopped"):
+            print(f"    stopped early: {r['stopped']} (sellbird discover --resume finishes it)")
 
         if args.no_profile:
             print("\n  PROFILE — skipped (--no-profile)")
@@ -1488,7 +1517,13 @@ def main():
     sub.add_argument("--limit", type=int, default=100,
                      help="Max records per query (default: 100)")
     sub.add_argument("--max-spend", type=float, default=1.0,
-                     help="Hard cap in dollars (default: 1.00)")
+                     help="Cap in dollars (default: 1.00): a hard stop for paid providers, "
+                          "only a warning for claude_search (plan quota)")
+    sub.add_argument("--count", type=int, default=0,
+                     help="How many companies you want: sets the results per query and "
+                          "stops once found (replaces --limit)")
+    sub.add_argument("--resume", action="store_true",
+                     help="Finish the last search that stopped, where it was")
     sub.add_argument("--preset", default="", choices=["", "yc", "hiring", "accelerator", "funding"],
                      help="A built-in search instead of your ICP's industries "
                           "(each needs a search provider like tinyfish, serper or dataforseo_serp). "
@@ -1667,6 +1702,12 @@ def main():
         print("    sellbird dashboard — Open the web dashboard")
         print()
         sys.exit(0)
+
+    from sellbird.service_env import load_service_env
+    source = load_service_env(PROJECT_ROOT)
+    if source:
+        print(f"  Brain settings from {source} (the same as the background service).",
+              file=sys.stderr)
 
     try:
         args.func(args)

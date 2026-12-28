@@ -16,7 +16,7 @@ sellbird sending pause          # kill switch, stops everything mid-flight
 sellbird retry-writes           # retry prospects the Writer gave up on after 3 unusable drafts
 ```
 
-**Per campaign.** In Outbound, Campaigns, a campaign with first emails waiting shows **Approve campaign (N)**: after a confirmation with the exact count it approves that campaign's first emails waiting for you, never a reply, a follow-up, another campaign's email or one held for review. **No follow-ups (first email only)** makes a campaign send just its first email: turning it on says how many follow-ups not yet sent it cancels, new people get only the first email, and the sender never sends a follow-up of that campaign.
+**Per campaign.** In Outbound, Campaigns, a campaign with first emails waiting shows **Approve campaign (N)**: after a confirmation with the exact count it approves that campaign's first emails waiting for you, never a reply, a follow-up, another campaign's email or one held for review. Its follow-ups waiting have their own button, **Approve follow-ups (N)**; first emails and follow-ups are never approved together. A campaign with risky people who got no email says how many, with a link to Outbound's Risky section. **No follow-ups (first email only)** makes a campaign send just its first email: turning it on says how many follow-ups not yet sent it cancels, new people get only the first email, and the sender never sends a follow-up of that campaign.
 
 **Order.** The sender sends due first emails (and replies) before due follow-ups; replies keep their place by time.
 

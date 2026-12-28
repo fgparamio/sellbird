@@ -7,6 +7,17 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Follow-ups can be approved per campaign.** A campaign with follow-ups
+  waiting shows **Approve follow-ups (N)**, apart from **Approve campaign (N)**,
+  even after all its first emails went out
+  (`POST /api/campaigns/{id}/approve-follow-ups`).
+- **A campaign shows its risky people who got no email.** It says how many and
+  links to Outbound's Risky section, instead of counting them as waiting.
+- **The headline counts every email waiting.** Today, the waiting card and
+  `sellbird outbox` showed the length of a capped list (200, 6 or 50).
+
 ### Added
 
 - **Approve a campaign.** A campaign with first emails waiting shows

@@ -9,7 +9,7 @@ mail lives in Microsoft 365.
 Exchange Online no longer accepts a password for IMAP, and SMTP AUTH is off
 by default in most tenants. The `smtp` provider can sometimes still send, but
 it can't read the inbox. Sellbird has to read replies to stop sequences, honor
-opt-outs and catch bounces. If it can send but can't read, it keeps emailing
+opt-outs and catch bounces. Sellbird also looks in Junk, for non-delivery reports only. If it can send but can't read, it keeps emailing
 people who already answered.
 
 The `microsoft` provider signs in with OAuth (authorization code + PKCE)

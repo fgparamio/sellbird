@@ -2655,6 +2655,16 @@ class StateManager:
                 row = await cursor.fetchone()
                 return dict(row) if row else None
 
+    async def find_sent_outbox_by_recipient(self, addresses: list[str]) -> dict | None:
+        """The latest sent email to the first of ``addresses`` that got one."""
+        for address in dict.fromkeys(_norm(a) for a in addresses):
+            rows = await self._fetch(
+                "SELECT * FROM outbox WHERE status = 'sent' AND lower(to_email) = ? "
+                "ORDER BY sent_at DESC LIMIT 1", (address,))
+            if rows:
+                return rows[0]
+        return None
+
     # ── Signal vocabulary (governed; user-confirmed before collection) ──
 
     async def upsert_signal_code(
@@ -3304,6 +3314,19 @@ class StateManager:
                                    + _RISKY_UNSTAGED.format("NOT")):
             out.setdefault(r["campaign_id"], []).append(r["prospect_id"])
         return out
+
+    async def risky_bounce_stats(self, last: int = 50) -> dict:
+        """Of the last ``last`` first emails sent to risky addresses, how many bounced."""
+        row = (await self._fetch(
+            "SELECT COUNT(*) AS sent, COALESCE(SUM(bounced), 0) AS bounced FROM ("
+            " SELECT s.id IS NOT NULL AS bounced FROM outbox o"
+            " JOIN prospects p ON p.id = o.prospect_id"
+            " LEFT JOIN suppressions s ON s.kind = 'address' AND s.source = 'bounce-risky'"
+            "  AND s.value = lower(o.to_email)"
+            " WHERE o.status = 'sent' AND o.kind = 'sequence' AND o.step = 1"
+            "  AND (p.email_status = 'risky' OR s.id IS NOT NULL)"
+            " ORDER BY o.sent_at DESC LIMIT ?)", (last,)))[0]
+        return {"sent": row["sent"], "bounced": row["bounced"]}
 
     async def campaigns_with_accepted_risky(self) -> list[Campaign]:
         """Active campaigns holding a risky person the user approved who has no email yet."""

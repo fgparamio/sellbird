@@ -1316,6 +1316,28 @@ async function loadDiscoverProviders() {
     showToast(data.running_kind === 'profile' ? 'Finished reading websites.' : 'Discovery finished.', 'success');
   }
   renderDiscoverResult(data.last_report, running);
+  renderUnfinished(data.unfinished);
+}
+
+function renderUnfinished(left) {
+  const el = document.getElementById('discover-unfinished');
+  if (!left) { el.innerHTML = ''; return; }
+  el.innerHTML = '<div class="subhead">A search stopped before finishing</div><div class="w"><div class="row">' +
+    '<div class="grow">' + (left.total ? '<p class="t">' + left.done + ' of ' + left.total + ' searches done</p>' : '') +
+    '<p class="s">' + escHtml(left.why) + '</p></div>' +
+    (left.resumable ? '<button class="btn btn-primary btn-sm rowbtn" onclick="resumeDiscovery(this)">Resume search</button>' : '') +
+    '</div></div>';
+}
+
+async function resumeDiscovery(btn) {
+  btn.disabled = true;
+  const data = await api('/api/discover/resume', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({max_spend: discoverBody().max_spend}),
+  });
+  if (data && data.success) showToast('Discovery started: ' + data.queries + ' queries.', 'success');
+  else showToast((data && data.message) || 'Could not start.', 'error');
+  loadDiscoverProviders();
 }
 
 function pickProvider(key) {
@@ -1333,7 +1355,7 @@ function discoverBody() {
     // Semicolons or newlines, never commas: "Denver, CO" is one city.
     cities: raw ? raw.split(/[;\n]/).map(c => c.trim()).filter(Boolean) : [],
     depth: Number(document.getElementById('disc-depth').value) || 30,
-    limit: Number(document.getElementById('disc-limit').value) || 100,
+    companies: Number(document.getElementById('disc-count').value) || 50,
     max_spend: Number(document.getElementById('disc-cap').value) || 1,
     preset: (document.getElementById('disc-preset') || {}).value || '',
   };
@@ -1353,13 +1375,18 @@ async function estimateDiscovery() {
   }
 
   const cap = discoverBody().max_spend;
-  const over = data.estimated_cost > cap;
+  // A quota source charges no money: its cap never blocks the run.
+  const over = !data.quota && data.estimated_cost > cap;
   el.innerHTML = '<div class="estimate-box">' +
     '<div class="amount ' + (data.free ? 'free' : 'paid') + '">' +
       (data.free ? 'Free' : '$' + data.estimated_cost.toFixed(4)) + '</div>' +
     '<div class="muted" style="font-size:13px;margin-top:2px">' +
       data.query_count + ' quer' + (data.query_count === 1 ? 'y' : 'ies') +
-      (data.free ? '' : ' &middot; cap is $' + cap.toFixed(2)) + '</div>' +
+      (data.quota ? ' &middot; uses your Claude plan, about $' + data.estimated_cost.toFixed(2)
+        : data.free ? '' : ' &middot; cap is $' + cap.toFixed(2)) + '</div>' +
+    (data.companies && data.reachable < data.companies
+      ? '<div class="test-result error" style="margin-top:12px">These searches can bring at most ' +
+        data.reachable + ' companies. Add cities or industries for more.</div>' : '') +
     (over ? '<div class="test-result error" style="margin-top:12px">' +
       'Over your cap. Raise the cap or narrow the search.</div>' : '') +
     '<div class="query-list">' +
@@ -1370,7 +1397,8 @@ async function estimateDiscovery() {
   const btn = document.getElementById('disc-run');
   btn.disabled = over;
   btn.textContent = over ? 'Over cap'
-    : (data.free ? 'Run, free' : 'Run, spend up to $' + data.estimated_cost.toFixed(2));
+    : (data.quota ? 'Run, uses your Claude plan'
+      : data.free ? 'Run, free' : 'Run, spend up to $' + data.estimated_cost.toFixed(2));
 }
 
 async function runDiscovery() {
@@ -1456,8 +1484,15 @@ function renderDiscoverResult(report, running) {
       (report.profiled_companies ? stat('Websites read', report.profiled_companies) : '') +
       stat('Actual cost', report.actual_cost ? '$' + report.actual_cost.toFixed(4) : 'free') +
     '</div>' +
-    (report.stopped ? '<div class="test-result error" style="margin-top:14px">' +
+    (report.stopped && report.stopped !== 'target reached' ? '<div class="test-result error" style="margin-top:14px">' +
       'Stopped early: ' + escHtml(report.stopped) + '</div>' : '') +
+    (report.warnings || []).map(w => '<div class="check-help">' + escHtml(w) + '</div>').join('') +
+    ((report.per_query || []).length
+      ? '<div class="card" style="margin-top:14px"><h2>' + (report.queries_ran || 0) + ' of ' +
+        (report.queries || 0) + ' searches run</h2>' + report.per_query.map(q =>
+          '<div class="check-help">$' + q.cost.toFixed(4) + ' &middot; ' + q.found + ' found &middot; ' +
+          '<span data-no-i18n>' + escHtml(q.query) + '</span></div>').join('') + '</div>'
+      : '') +
     ((report.errors || []).length
       ? '<div class="card" style="margin-top:14px"><h2>Problems</h2>' +
         (report.errors || []).slice(0, 8).map(e =>

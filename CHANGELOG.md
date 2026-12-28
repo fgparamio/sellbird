@@ -9,118 +9,14 @@ minor versions can still change behaviour.
 
 ### Added
 
-- **Approve a campaign.** A campaign with first emails waiting shows
-  **Approve campaign (N)**; it asks first with the exact count and approves
-  only that campaign's waiting first emails (never replies, follow-ups or
-  emails held for review). Also `sellbird outbox --approve-campaign <id>` and
-  `POST /api/campaigns/{id}/approve`.
-- **No follow-ups, per campaign.** A campaign can send its first email only:
-  turning it on cancels its follow-ups not yet sent (the count is shown
-  first), new people get only the first email, and the sender never sends a
-  follow-up of it. `POST /api/campaigns/{id}/follow-ups`.
-
-### Changed
-
-- **First emails go out before follow-ups.** The sender's queue puts due
-  first emails (and replies, which keep their place) ahead of due follow-ups.
-
-- **New campaign from the dashboard.** Outbound, Campaigns has a **New
-  campaign** button: a name, the first email (subject and body, with merge
-  fields) and its people, from a CSV (imported as `sellbird import` does) or
-  people already in People (`POST /api/campaigns`). Nobody on the never-email
-  list or opted out is included. The campaign is a draft: its email is staged
-  into the Outbox and waits for you like any other. Your coding agent can
-  create one too (MCP `campaign_create`); sending still needs your approval.
-- **Follow-ups in a new campaign.** The New campaign form has **Add follow-up**
-  (subject, body, days after the previous email), and `POST /api/campaigns` and
-  MCP `campaign_create` take `steps` [{subject, body, delay_days}]; `subject` and
-  `body` stay the one-email shorthand. Follow-ups go only to people who haven't
-  replied, and wait while the campaign is paused. A merge tag Sellbird can't
-  fill is refused when the campaign is created.
-
-- **Pause and resume any campaign from the dashboard.** Every running campaign
-  shows **Pause** on its card, and a paused one shows **Resume**
-  (`POST /api/campaigns/{id}/pause|resume`); a completed one has nothing left to
-  send, so it shows neither. A campaign on Instantly is paused there (if
-  Instantly refuses, nothing changes and the card says why). A campaign Sellbird
-  sends itself is paused in Sellbird: its queued email stays in the Outbox,
-  follow-ups wait, and the writer drafts nothing for it, until you resume it;
-  sending windows and daily limits apply as before. Replies to people who wrote
-  back still go out. Your coding agent can pause a campaign (MCP
-  `campaign_pause`) but never resume one: `campaign_resume` is refused for it,
-  like resuming sending.
-
-### Fixed
-
-- **An SMTP inbox that can't log in to IMAP holds sending instead of reading
-  as empty.** A refused IMAP login (a Gmail account that wants an app
-  password, a changed password) was logged and then reported as "no new
-  replies", so replies to that inbox went unread, their follow-ups could still
-  go out, and nothing on Today said so. The IMAP read now raises like the Gmail
-  and Microsoft readers do: sending is held, Today and `sellbird status` show
-  "couldn't read your inbox" with the inbox, the reason and the fix, and every
-  failing inbox is named rather than only the last one.
-- **Drafts held by an unread inbox no longer stop prospecting and writing.**
-  While sending was held because replies couldn't be read, ready drafts still
-  made `send_campaign` the cycle's job, which deployed nothing, so the Scout
-  and the Writer never ran until the inbox was fixed. A read hold now counts
-  as held, like the sending kill switch.
-
-## [0.5.0] - 2026-11-24
-
-**Your sales team, inside your agent.** Sellbird now lives where you already
-work: in Claude Code, Claude desktop and Codex.
-
-- **Connect in one click.** `sellbird connect`, or Connect in the dashboard
-  under Set up, Your agent, adds Sellbird to Claude Code, Claude desktop and
-  Codex. No config files to edit, no keys pasted anywhere. Your agent gets its
-  own key with limited reach.
-- **Ask your agent "What needs me?"** It answers with a card in the chat: what
-  Sellbird did, what is waiting for your OK, how each campaign is doing. One
-  click opens the full app beside the chat, already signed in.
-- **A new app, built around your agent.** A dock with six places (Today,
-  Outbound, Inbound, People, Calendar, Numbers) and Set up. Pages open with
-  one sentence on where things stand, Today shows what your agent did and
-  what only you can decide, and drafts show why each person was picked.
-- **Everything in one place.** Outbound, inbound leads from your site's forms,
-  texts with consent, brand mentions, social playbooks, people with stages,
-  a calendar with week and month views, and numbers with charts over time and
-  a found-to-meeting funnel.
-- **You stay in charge.** Your agent can read, draft, plan and explain.
-  Approving, sending, buying and resuming are always your clicks.
-
-### Upgrading from 0.3 and 0.4
-
-```bash
-git pull
-pip install -e .
-sellbird connect        # once, to add Sellbird to your agents
-sellbird dashboard
-```
-
-- **Your data and settings are kept.** The database gains its new tables and
-  columns on first start (stages, sources, events, consent, leads, mentions,
-  social posts), and each person you already have gets a stage from their
-  status. Nothing is deleted. `sellbird.yaml`,
-  `sellbird.local.yaml`, `.env`, `prompts/` and `skills/` are left as they are,
-  and your dashboard sign-in still works.
-- **No config change is required.** Everything new is off or waits for you
-  until you turn it on: signals still need your confirmation, texting needs
-  Twilio keys and a recorded yes per person, webhooks need an address under
-  `webhooks:`, and form leads need `inbound.form_senders`. Sequences keep three
-  emails unless you set `writer.sequence_length`.
-- **Reconnect your agents.** If you added Sellbird to Claude Code, Claude
-  desktop or Codex by hand (or with `sellbird mcp install`), run
-  `sellbird connect`: it shows the change, replaces the old entry on your yes
-  and keeps a copy of each settings file. Start a new Claude Code or Codex
-  session; quit Claude desktop completely and open it again. Then ask "Open
-  Sellbird".
-- **Bookmarks still work.** The dashboard's old tab names (`#inbox`,
-  `#contacts` and so on) open the matching page in the new dock.
-- **Coming from Harvey (before 0.4)?** Your files are renamed on first run
-  as before: see "Upgrading from Harvey" in the README.
-
-### Added
+- **Say how many companies you want.** Find businesses asks «How many
+  companies do you want?» (`sellbird discover --count N`), sets the results
+  per query from it and stops once found. It replaces «Results per query» in
+  the dashboard.
+- **Resume a stopped search.** A search that stopped says why and how far it
+  got, and runs only what was left (`sellbird discover --resume`,
+  `POST /api/discover/resume`). A run row left at «running» by a killed
+  process is closed by the next search.
 
 - **The dashboard, agent first.** Every page opens with a sentence that says
   where things stand; on Today and Outbound it is your agent's report ("Claude
@@ -349,6 +245,127 @@ sellbird dashboard
   a day) runs out, the Today page, `sellbird status` and the Outbox reason point
   to the command. Free keys now give 100 checks a day for their first 14 days,
   then 25, and the docs say so.
+
+### Fixed
+
+- **Claude web search is no longer stopped by the dollar cap.** It uses your
+  plan's quota, so the cap only warns; paid providers keep a hard stop. Each
+  run lists what each search cost and found.
+- **Commands typed by hand use the background service's brain settings**
+  (macOS LaunchAgent for the same folder) when your shell and `.env` set no
+  Anthropic endpoint or key, and say where they came from.
+- **Placeholders no longer look like values** (Cities, Language, Country).
+
+- **Approve a campaign.** A campaign with first emails waiting shows
+  **Approve campaign (N)**; it asks first with the exact count and approves
+  only that campaign's waiting first emails (never replies, follow-ups or
+  emails held for review). Also `sellbird outbox --approve-campaign <id>` and
+  `POST /api/campaigns/{id}/approve`.
+- **No follow-ups, per campaign.** A campaign can send its first email only:
+  turning it on cancels its follow-ups not yet sent (the count is shown
+  first), new people get only the first email, and the sender never sends a
+  follow-up of it. `POST /api/campaigns/{id}/follow-ups`.
+
+### Changed
+
+- **First emails go out before follow-ups.** The sender's queue puts due
+  first emails (and replies, which keep their place) ahead of due follow-ups.
+
+- **New campaign from the dashboard.** Outbound, Campaigns has a **New
+  campaign** button: a name, the first email (subject and body, with merge
+  fields) and its people, from a CSV (imported as `sellbird import` does) or
+  people already in People (`POST /api/campaigns`). Nobody on the never-email
+  list or opted out is included. The campaign is a draft: its email is staged
+  into the Outbox and waits for you like any other. Your coding agent can
+  create one too (MCP `campaign_create`); sending still needs your approval.
+- **Follow-ups in a new campaign.** The New campaign form has **Add follow-up**
+  (subject, body, days after the previous email), and `POST /api/campaigns` and
+  MCP `campaign_create` take `steps` [{subject, body, delay_days}]; `subject` and
+  `body` stay the one-email shorthand. Follow-ups go only to people who haven't
+  replied, and wait while the campaign is paused. A merge tag Sellbird can't
+  fill is refused when the campaign is created.
+
+- **Pause and resume any campaign from the dashboard.** Every running campaign
+  shows **Pause** on its card, and a paused one shows **Resume**
+  (`POST /api/campaigns/{id}/pause|resume`); a completed one has nothing left to
+  send, so it shows neither. A campaign on Instantly is paused there (if
+  Instantly refuses, nothing changes and the card says why). A campaign Sellbird
+  sends itself is paused in Sellbird: its queued email stays in the Outbox,
+  follow-ups wait, and the writer drafts nothing for it, until you resume it;
+  sending windows and daily limits apply as before. Replies to people who wrote
+  back still go out. Your coding agent can pause a campaign (MCP
+  `campaign_pause`) but never resume one: `campaign_resume` is refused for it,
+  like resuming sending.
+
+### Fixed
+
+- **An SMTP inbox that can't log in to IMAP holds sending instead of reading
+  as empty.** A refused IMAP login (a Gmail account that wants an app
+  password, a changed password) was logged and then reported as "no new
+  replies", so replies to that inbox went unread, their follow-ups could still
+  go out, and nothing on Today said so. The IMAP read now raises like the Gmail
+  and Microsoft readers do: sending is held, Today and `sellbird status` show
+  "couldn't read your inbox" with the inbox, the reason and the fix, and every
+  failing inbox is named rather than only the last one.
+- **Drafts held by an unread inbox no longer stop prospecting and writing.**
+  While sending was held because replies couldn't be read, ready drafts still
+  made `send_campaign` the cycle's job, which deployed nothing, so the Scout
+  and the Writer never ran until the inbox was fixed. A read hold now counts
+  as held, like the sending kill switch.
+
+## [0.5.0] - 2026-11-24
+
+**Your sales team, inside your agent.** Sellbird now lives where you already
+work: in Claude Code, Claude desktop and Codex.
+
+- **Connect in one click.** `sellbird connect`, or Connect in the dashboard
+  under Set up, Your agent, adds Sellbird to Claude Code, Claude desktop and
+  Codex. No config files to edit, no keys pasted anywhere. Your agent gets its
+  own key with limited reach.
+- **Ask your agent "What needs me?"** It answers with a card in the chat: what
+  Sellbird did, what is waiting for your OK, how each campaign is doing. One
+  click opens the full app beside the chat, already signed in.
+- **A new app, built around your agent.** A dock with six places (Today,
+  Outbound, Inbound, People, Calendar, Numbers) and Set up. Pages open with
+  one sentence on where things stand, Today shows what your agent did and
+  what only you can decide, and drafts show why each person was picked.
+- **Everything in one place.** Outbound, inbound leads from your site's forms,
+  texts with consent, brand mentions, social playbooks, people with stages,
+  a calendar with week and month views, and numbers with charts over time and
+  a found-to-meeting funnel.
+- **You stay in charge.** Your agent can read, draft, plan and explain.
+  Approving, sending, buying and resuming are always your clicks.
+
+### Upgrading from 0.3 and 0.4
+
+```bash
+git pull
+pip install -e .
+sellbird connect        # once, to add Sellbird to your agents
+sellbird dashboard
+```
+
+- **Your data and settings are kept.** The database gains its new tables and
+  columns on first start (stages, sources, events, consent, leads, mentions,
+  social posts), and each person you already have gets a stage from their
+  status. Nothing is deleted. `sellbird.yaml`,
+  `sellbird.local.yaml`, `.env`, `prompts/` and `skills/` are left as they are,
+  and your dashboard sign-in still works.
+- **No config change is required.** Everything new is off or waits for you
+  until you turn it on: signals still need your confirmation, texting needs
+  Twilio keys and a recorded yes per person, webhooks need an address under
+  `webhooks:`, and form leads need `inbound.form_senders`. Sequences keep three
+  emails unless you set `writer.sequence_length`.
+- **Reconnect your agents.** If you added Sellbird to Claude Code, Claude
+  desktop or Codex by hand (or with `sellbird mcp install`), run
+  `sellbird connect`: it shows the change, replaces the old entry on your yes
+  and keeps a copy of each settings file. Start a new Claude Code or Codex
+  session; quit Claude desktop completely and open it again. Then ask "Open
+  Sellbird".
+- **Bookmarks still work.** The dashboard's old tab names (`#inbox`,
+  `#contacts` and so on) open the matching page in the new dock.
+- **Coming from Harvey (before 0.4)?** Your files are renamed on first run
+  as before: see "Upgrading from Harvey" in the README.
 
 ### Changed
 

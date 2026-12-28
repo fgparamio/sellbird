@@ -2154,10 +2154,12 @@ async function loadOutbox() {
     // Risky addresses get no email while risky sending is off; Approve lets one go.
     table('Risky', data.risky, [
       ['Name', r => [r.first_name, r.last_name].filter(Boolean).join(' ')], ['Email', r => r.email],
+      ['Status', () => badge('risky'), false, true],
       ['Campaign', r => r.campaign_name, true],
       ['', r => '<button type="button" class="btn btn-secondary btn-sm" onclick="riskyApprove(\'' +
         escHtml(r.prospect_id) + '\')">Approve</button>', false, true],
-    ], '', ((data.risky || []).length ? '<button type="button" class="btn btn-primary btn-sm" onclick="riskyApproveAll()">Approve all ' +
+    ], '', riskyNote(data.risky_bounces) +
+      ((data.risky || []).length ? '<button type="button" class="btn btn-primary btn-sm" onclick="riskyApproveAll()">Approve all ' +
       (Number(data.risky_total) || data.risky.length) + '</button>' : '') +
       (Number(data.risky_queued) ? ' <button type="button" class="btn btn-secondary btn-sm" onclick="riskyUnapprove()">Back to Risky: ' +
         Number(data.risky_queued) + ' queued</button>' : ''),
@@ -2642,6 +2644,27 @@ async function riskyUnapprove() {
   if (data && data.success) showToast('Back in Risky: ' + data.dropped + ' unsent email(s) dropped.', 'success');
   else showToast(failMsg(data, 'Undo failed.'), 'error');
   loadOutbox();
+}
+
+// What «risky» means, where the addresses come from and what it has cost so far.
+const RISKY_NOTES = [
+  'Verified: the company’s server confirms that the mailbox exists.',
+  'Risky (catch-all): the server accepts any address, so there is no way to know until you send. Many were guessed from the company’s pattern (first.last@).',
+  'Bad: never sent.',
+  'This list is under Outbound, Waiting for you. The switch to send to all of them is under Set up, Limits.'
+];
+function riskyNote(b) {
+  return RISKY_NOTES.map(t => '<p class="mini">' + escHtml(t) + '</p>').join('') +
+    (b && b.sent ? '<p class="mini t-waiting">Of the last ' + Number(b.sent) + ' sent to risky addresses, ' +
+      Number(b.bounced) + ' bounced.</p>' : '');
+}
+async function limitsRisky(send) {
+  if (send && !await askApp('Send to risky addresses? Many of them can bounce, and bounces hurt your mailbox.', 'Turn on')) return;
+  const res = await api('/api/risky-sending', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({send})});
+  if (res && res.success) showToast(send ? 'Risky addresses are sent to.' : 'Risky addresses are not sent to.', 'success');
+  else showToast(failMsg(res, 'Could not change risky sending.'), 'error');
+  loadLimits();
 }
 
 function riskyDone(data) {
@@ -5384,8 +5407,11 @@ function limitsHtml(d) {
         escHtml(q.start || '') + ' to ' + escHtml(q.end || '')) +
       r('Follow-ups', 'They stop on a reply, a booked meeting or an opt-out. <code>writer.sequence_length</code>',
         d.follow_ups ? escHtml(String(d.sequence_length)) + ' emails' : 'Off') +
-      r('Catch-all addresses', 'Addresses that cannot be confirmed either way. <code>channels.email.send_to_risky</code>',
-        d.send_to_risky ? 'Sent to' : 'Not sent to') +
+      '<div class="row"><div class="grow"><p class="t">Send to risky addresses</p><p class="s">' +
+        (d.send_to_risky ? 'On. Risky (catch-all) addresses are emailed like verified ones, and many can bounce.'
+          : 'Off. Risky (catch-all) addresses wait in Outbound, Waiting for you, until you approve them.') +
+        '</p></div><button class="btn btn-secondary btn-sm" onclick="limitsRisky(' + !d.send_to_risky + ')">' +
+        (d.send_to_risky ? 'Turn off' : 'Turn on') + '</button></div>' +
       '<p class="w-f">Change these in ' + file + '. A running Sellbird picks them up on its next cycle.</p></div></section>' +
     (t ? '<section class="sec"><h2>Text limits</h2><div class="w">' +
       r('Texting', t.enabled ? 'Approved texts go out each cycle.' : 'Nothing sends while it is off.', t.enabled ? 'On' : 'Off', t.enabled ? 'good' : '') +

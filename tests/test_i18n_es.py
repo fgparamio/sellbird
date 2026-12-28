@@ -236,3 +236,19 @@ def test_questions_open_the_app_s_own_window_never_the_browser_s():
     assert 'id="ask-dialog"' in (web / "index.html").read_text(encoding="utf-8")
     got = _tr("es", ["First email only", "Use this folder"])
     assert got == {"First email only": "Solo el primer correo", "Use this folder": "Usar esta carpeta"}
+
+
+def test_risky_reads_as_dudosas_and_says_what_it_means():
+    from_js = (WEB / "app.js").read_text()
+    texts = ["Risky", "Catch-all", "Send to risky addresses", "Turn on", "Turn off"]
+    notes = re.findall(r"RISKY_NOTES = \[(.*?)\];", from_js, re.S)
+    assert notes
+    texts += re.findall(r"'((?:[^'\\]|\\.)*)'", notes[0])
+    texts.append("Of the last 8 sent to risky addresses, 6 bounced.")
+    got = _tr("es", texts)
+    spanish = [got[t] for t in texts]
+    assert spanish[:2] == ["Dudosas", "Dudosa (catch-all)"]
+    assert spanish[-1] == "De las últimas 8 enviadas a dudosas, rebotaron 6."
+    for english, es in zip(texts, spanish):
+        assert es != english, english
+    assert not any("rriesgad" in es for es in spanish)

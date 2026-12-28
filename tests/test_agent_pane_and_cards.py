@@ -352,6 +352,19 @@ def test_a_pane_cannot_turn_on_autopilot_but_can_go_back_to_approval(client, age
     assert client.post("/api/sending-mode", json=on).status_code == 200
 
 
+def test_only_you_can_turn_on_risky_sending(client, agent, tmp_path, monkeypatch):  # noqa: F811
+    import shutil
+    from sellbird.paths import PROJECT_ROOT
+    cfg = tmp_path / "sellbird.yaml"
+    shutil.copy(PROJECT_ROOT / "sellbird.yaml", cfg)
+    monkeypatch.setattr(dash, "_resolve_config_file", lambda: cfg)
+    h = _pane_headers(agent)
+    with _browser() as http:
+        assert http.post("/api/risky-sending", json={"send": True}, headers=h).status_code == 403
+    assert agent.post("/api/risky-sending", json={"send": True}).status_code == 403
+    assert client.post("/api/risky-sending", json={"send": True}).status_code == 200
+
+
 def test_a_pane_cannot_make_links_for_more_panes(client, agent):  # noqa: F811
     h = _pane_headers(agent)
     with _browser() as http:

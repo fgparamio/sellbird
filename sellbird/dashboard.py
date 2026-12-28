@@ -2814,6 +2814,7 @@ async def get_outbox_api():
             # Scheduled shows how today goes: sent today against the daily cap.
             "sent_today": await state.count_outbox_sent_today(),
             "daily_limit": _daily_limit(),
+            "risky_bounces": await state.risky_bounce_stats(),
             "risky_queued": int((await query_db(_RISKY_QUEUED_SQL))[0]["n"]),
             "sent_total": int((await query_db(
                 "SELECT COUNT(*) AS n FROM outbox WHERE status = 'sent'"))[0]["n"]),
@@ -2897,6 +2898,32 @@ async def set_sending_mode(request: Request):
     if mode == "approval":
         out["requeued"] = requeued
     return out
+
+
+@app.post("/api/risky-sending")
+async def set_risky_sending(request: Request):
+    """{"send": true|false}: channels.email.send_to_risky. Turning it on is
+    yours alone; turning it off works from anywhere."""
+    from sellbird.config import ConfigError, set_send_to_risky
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    send = body.get("send") if isinstance(body, dict) else None
+    if not isinstance(send, bool):
+        return _refuse('expected {"send": true} or {"send": false}', 400)
+    refused = _yours_alone(request) if send else None
+    if refused:
+        return refused
+    path = _resolve_config_file()
+    try:
+        set_send_to_risky(send, path)
+    except ConfigError as e:
+        return _refuse(str(e), 409)
+    state = _state()
+    await state.init_db()
+    await state.log_action("risky_sending", "dashboard", {"send": send, "file": path.name})
+    return {"success": True, "send": send}
 
 
 @app.post("/api/outbox/approve-all")

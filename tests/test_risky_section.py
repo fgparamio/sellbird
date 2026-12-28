@@ -122,3 +122,43 @@ def test_back_to_risky_drops_unsent_emails_and_lists_them_again(client):
     assert [r["prospect_id"] for r in got["risky"]] == [risky] and got["risky_queued"] == 0
     assert [r[0] for r in db.execute("SELECT status FROM outbox")] == ["sent"]
     assert not run(state.risky_accepted(risky))
+
+
+def test_the_outbox_says_how_many_risky_emails_bounced(client):
+    state, http = client
+    risky, _, cid = _seed(state)
+    assert http.get("/api/outbox").json()["risky_bounces"] == {"sent": 0, "bounced": 0}
+
+
+def test_the_risky_section_explains_itself_before_approve_all():
+    from pathlib import Path
+    js = (Path(__file__).parent.parent / "sellbird/web/app.js").read_text()
+    assert "riskyNote(data.risky_bounces)" in js
+    assert js.index("riskyNote(data.risky_bounces)") < js.index('onclick="riskyApproveAll()"')
+
+
+# ── the switch in Set up ──
+
+
+def test_risky_sending_is_off_until_you_turn_it_on_and_keeps_the_file(client, monkeypatch, tmp_path):
+    import shutil
+    from sellbird.config import load_config, refresh_sending_mode
+    from sellbird.paths import PROJECT_ROOT
+    import sellbird.dashboard as dashboard
+    path = tmp_path / "trained.yaml"
+    shutil.copy(PROJECT_ROOT / "sellbird.yaml", path)
+    monkeypatch.setattr(dashboard, "_resolve_config_file", lambda: path)
+    state, http = client
+    running = load_config(str(path))
+    refresh_sending_mode(running, path)
+    assert http.get("/api/limits").json()["send_to_risky"] is False
+
+    assert http.post("/api/risky-sending", json={"send": True}).json() == {"success": True, "send": True}
+    assert http.get("/api/limits").json()["send_to_risky"] is True
+    refresh_sending_mode(running, path)              # a running Sellbird, next cycle
+    assert running.channels.email.send_to_risky is True
+
+    assert http.post("/api/risky-sending", json={"send": "yes"}).status_code == 400
+    assert http.post("/api/risky-sending", json={"send": False}).json()["success"]
+    refresh_sending_mode(running, path)
+    assert running.channels.email.send_to_risky is False

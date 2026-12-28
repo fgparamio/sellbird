@@ -1107,8 +1107,6 @@ def load_env() -> EnvConfig:
 # waits in the Outbox for you; false is autopilot. The dashboard can switch
 # it, so it is edited in place: one line changes and the comments stay.
 
-_APPROVAL_LINE_RE = re.compile(
-    r"^(?P<lead>[ \t]*require_approval[ \t]*:[ \t]*)(?P<val>[^\s#]+)", re.MULTILINE)
 _EMAIL_KEY_RE = re.compile(r"^(?P<ind>[ \t]+)email[ \t]*:[ \t]*(?:#.*)?$", re.MULTILINE)
 
 
@@ -1118,10 +1116,11 @@ def _email_section(data):
     return email if isinstance(email, dict) else None
 
 
-def _with_approval_line(raw: str, word: str) -> list[str]:
-    """Ways to say require_approval: <word> in ``raw``: change the line that
-    is there, or add one under an ``email:`` key."""
-    out = [raw[:m.start("val")] + word + raw[m.end("val"):] for m in _APPROVAL_LINE_RE.finditer(raw)]
+def _with_email_line(raw: str, key: str, word: str) -> list[str]:
+    """Ways to say <key>: <word> in ``raw``: change the line that is there, or
+    add one under an ``email:`` key."""
+    line_re = re.compile(rf"^(?P<lead>[ \t]*{key}[ \t]*:[ \t]*)(?P<val>[^\s#]+)", re.MULTILINE)
+    out = [raw[:m.start("val")] + word + raw[m.end("val"):] for m in line_re.finditer(raw)]
     for m in _EMAIL_KEY_RE.finditer(raw):
         child = m.group("ind") + "  "
         for line in raw[m.end():].split("\n")[1:]:
@@ -1131,12 +1130,22 @@ def _with_approval_line(raw: str, word: str) -> list[str]:
             if len(indent) > len(m.group("ind")):
                 child = indent
             break
-        out.append(raw[:m.end()] + f"\n{child}require_approval: {word}" + raw[m.end():])
+        out.append(raw[:m.end()] + f"\n{child}{key}: {word}" + raw[m.end():])
     return out
 
 
 def set_require_approval(value: bool, path=None) -> Path:
-    """Write channels.email.require_approval into the config file Sellbird
+    """Write channels.email.require_approval (see _set_email_flag)."""
+    return _set_email_flag("require_approval", value, path)
+
+
+def set_send_to_risky(value: bool, path=None) -> Path:
+    """Write channels.email.send_to_risky (see _set_email_flag)."""
+    return _set_email_flag("send_to_risky", value, path)
+
+
+def _set_email_flag(key: str, value: bool, path=None) -> Path:
+    """Write channels.email.<key> into the config file Sellbird
     reads (sellbird.local.yaml wins, as in load_config). Only that value
     changes: the result must parse to the same settings apart from it, or
     nothing is written and ConfigError says to set it by hand."""
@@ -1150,18 +1159,18 @@ def set_require_approval(value: bool, path=None) -> Path:
         raw = data_bytes.decode("utf-8-sig").replace("\r\n", "\n")
     except UnicodeDecodeError:
         raise ConfigError(f"{path.name} isn't UTF-8, so it isn't rewritten. Set "
-                          f"channels.email.require_approval there by hand.")
+                          f"channels.email.{key} there by hand.")
     try:
         data = yaml.safe_load(raw)
     except yaml.YAMLError as e:
         raise ConfigError(f"Invalid YAML in {path.name}: {e}")
     if _email_section(data) is None:
         raise ConfigError(f"{path.name} has no channels.email section. Set "
-                          f"channels.email.require_approval there by hand.")
+                          f"channels.email.{key} there by hand.")
     expected = copy.deepcopy(data)
-    _email_section(expected)["require_approval"] = bool(value)
+    _email_section(expected)[key] = bool(value)
     word = "true" if value else "false"
-    for new in _with_approval_line(raw, word):
+    for new in _with_email_line(raw, key, word):
         try:
             if yaml.safe_load(new) != expected:
                 continue
@@ -1179,17 +1188,26 @@ def set_require_approval(value: bool, path=None) -> Path:
             tmp.unlink(missing_ok=True)
         _mode_cache.pop(str(target), None)
         return path
-    raise ConfigError(f"Couldn't change require_approval in {path.name} safely. "
-                      f"Set channels.email.require_approval: {word} there by hand.")
+    raise ConfigError(f"Couldn't change {key} in {path.name} safely. "
+                      f"Set channels.email.{key}: {word} there by hand.")
 
 
 _mode_cache: dict[str, tuple[tuple, object]] = {}
 
 
+def _as_bool(value) -> bool | None:
+    """Read the way load_config reads it: "true", 'no', on..."""
+    try:
+        return TypeAdapter(bool).validate_python(value)
+    except ValidationError:
+        return None
+
+
 def refresh_sending_mode(config, path=None) -> bool:
     """Bring a running config's require_approval in line with the file it was
     loaded from, so a switch made while Sellbird runs counts at once: the
-    sender, writer and handler call this before they queue or send. Cheap:
+    sender, writer and handler call this before they queue or send
+    (send_to_risky follows the file the same way). Cheap:
     the file is only read again when it changed. True when the value
     changed. A config not loaded from a file, or a file that can't be read,
     leaves the running value alone."""
@@ -1203,18 +1221,16 @@ def refresh_sending_mode(config, path=None) -> bool:
         stamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
         cached = _mode_cache.get(str(target))
         if cached and cached[0] == stamp:
-            value = cached[1]
+            value, risky = cached[1]
         else:
             email = _email_section(yaml.safe_load(read_user_text(target)))
-            value = email.get("require_approval", True) if email is not None else None
-            try:
-                # Read the way load_config reads it: "true", 'no', on...
-                value = TypeAdapter(bool).validate_python(value)
-            except ValidationError:
-                value = None
-            _mode_cache[str(target)] = (stamp, value)
+            value = _as_bool(email.get("require_approval", True)) if email is not None else None
+            risky = _as_bool(email.get("send_to_risky", False)) if email is not None else None
+            _mode_cache[str(target)] = (stamp, (value, risky))
     except Exception:
         return False
+    if risky is not None:
+        config.channels.email.send_to_risky = risky
     if not isinstance(value, bool) or value == config.channels.email.require_approval:
         return False
     config.channels.email.require_approval = value

@@ -7,8 +7,20 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Rejected emails are recorded as bounces.** Microsoft 365's reports are
+  recognised (in Spanish too, and any delivery-status report), matched by the
+  recipient they name when they carry no In-Reply-To, and also found in Junk.
+  They suppress the address and count toward the bounce stop. Delay notices no
+  longer count.
+
 ### Added
 
+- **Send to risky addresses** is a switch under Set up, Limits and rules; off
+  by default, and only you can turn it on.
+- The Risky section says what verified, risky and bad mean, and how many of
+  the last emails to risky addresses bounced. In Spanish it reads «Dudosas».
 - **Approve a campaign.** A campaign with first emails waiting shows
   **Approve campaign (N)**; it asks first with the exact count and approves
   only that campaign's waiting first emails (never replies, follow-ups or

@@ -246,18 +246,21 @@ def needs_you_card(outbox: dict, conversations, leads: dict, social: dict, texti
         who = " ".join(x for x in (text.get("first_name"), text.get("last_name")) if x) or text.get("phone") or ""
         rows.append({"title": "Text to " + who, "detail": _short(text.get("body")), "tag": "Draft text",
                      "tone": "acc", "page": "texts", "action": "Review"})
-    pending = len(outbox.get("pending") or [])
+    # The list stops at 100 and this card shows 6 of them: count every one waiting.
+    listed = len(outbox.get("pending") or [])
+    pending = max(listed, _n(outbox.get("pending_total")))
+    waiting = len(rows) + pending - min(listed, 6)
     for r in rows:   # every row here is yours to decide: "Only you" sits once, on the header
         r["attention"] = r["tone"] == "bad"
     leads_new = len([x for x in (leads.get("leads") or []) if x.get("status") in ("new", "unreadable")])
     posts = len(social.get("waiting") or []) + len(texting.get("pending") or [])
     return {
-        "kind": "needs_you", "title": "Waiting for you", "count": len(rows), "only_you": bool(rows),
-        "answer": (_plural(len(rows), "thing is", "things are") + " waiting for your decision. Each opens in the dashboard, "
+        "kind": "needs_you", "title": "Waiting for you", "count": waiting, "only_you": bool(rows),
+        "answer": (_plural(waiting, "thing is", "things are") + " waiting for your decision. Each opens in the dashboard, "
                    "where only you can approve it." if rows else "Nothing is waiting for you."),
         "tiles": [_tile("Emails", pending, tone="wait" if pending else ""), _tile("Conversations", len(handed), tone="bad" if handed else ""),
                   _tile("Leads", leads_new), _tile("Posts and texts", posts)],
-        "subtitle": (f"{len(rows)} things are waiting for your decision." if rows else "Nothing is waiting for you."),
+        "subtitle": (f"{waiting} things are waiting for your decision." if rows else "Nothing is waiting for you."),
         "stats": [[pending, "emails"], [len(handed), "conversations"],
                   [len([x for x in (leads.get("leads") or []) if x.get("status") in ("new", "unreadable")]), "leads"],
                   [len(social.get("waiting") or []) + len(texting.get("pending") or []), "posts and texts"]],

@@ -3173,7 +3173,8 @@ function campaignRecipients(c) {
     return '<a class="rcpt-row" href="#person/' + encodeURIComponent(r.id) + '" onclick="openPerson(' + jsq(r.id) + ');return false">' +
       '<span class="rcpt-co">' + escHtml(r.company || who || r.email) + (who && r.company ? ' &middot; ' + escHtml(who) : '') + '</span>' +
       '<span class="rcpt-mail">' + escHtml(r.email || '') + '</span>' +
-      '<span class="muted rcpt-st">' + escHtml(r.status || '') + '</span></a>';
+      '<span class="muted rcpt-st">' + ((c.no_email_risky || []).includes(r.id) ? 'no email: doubtful address'
+        : escHtml(r.status || '')) + '</span></a>';
   }).join('');
   return '<details class="rcpt-list" data-fold="r-' + escHtml(String(c.id)) + '"><summary>Recipients (' + rs.length + ')</summary>' + rows + '</details>';
 }
@@ -3187,11 +3188,22 @@ function campaignToggleBtn(c, i) {
     (action === 'pause' ? 'Pause' : 'Resume') + '</button>';
 }
 
-// «Approve campaign»: its first emails waiting for you, nothing else.
+// «Approve campaign»: its first emails waiting for you, nothing else. The
+// follow-ups have their own button: the two are never approved together.
 function campaignApproveBtn(c, i) {
-  const n = c.approvable_first || 0;
-  return n ? '<button class="btn btn-primary btn-sm" onclick="event.preventDefault();approveCampaign(' + i + ')">' +
-    'Approve campaign (' + n + ')</button>' : '';
+  const btn = (cls, fn, label) => '<button class="btn ' + cls + ' btn-sm" onclick="event.preventDefault();' + fn +
+    '(' + i + ')">' + label + '</button>';
+  const first = c.approvable_first || 0, later = c.approvable_follow_ups || 0;
+  return (first ? btn('btn-primary', 'approveCampaign', 'Approve campaign (' + first + ')') : '') +
+    (later ? btn('btn-secondary', 'approveFollowUps', 'Approve follow-ups (' + later + ')') : '');
+}
+
+// Risky people get no email while risky sending is off, so they are not waiting on you.
+function campaignNoEmailLine(c) {
+  const n = (c.no_email_risky || []).length;
+  return n ? '<p class="ask" style="margin:8px 0 0"><span>' + n + ' with no email: doubtful address</span> ' +
+    '<button type="button" class="linkq" onclick="event.preventDefault();_folds.add(\'ob-risky\');' +
+    'goFix(\'outbox\',\'ob-risky\')">See them in Outbox → Risky</button></p>' : '';
 }
 
 // The app's own yes/no window, never the browser's confirm box (owner 2026-12-22: a
@@ -3211,15 +3223,25 @@ function askApp(text, okLabel) {
   });
 }
 
-async function approveCampaign(i) {
+function approveCampaign(i) {
+  return approveOfCampaign(i, false);
+}
+
+function approveFollowUps(i) {
+  return approveOfCampaign(i, true);
+}
+
+async function approveOfCampaign(i, followUps) {
   const c = _campaigns[i];
   if (!c) return;
-  const n = c.approvable_first || 0;
-  const ask = 'Approve ' + n + ' first email' + (n === 1 ? '' : 's') + ' of «' + (c.name || 'this campaign') +
-    '»? They will really be sent, on schedule. Replies, follow-ups and emails held for review are left out.';
+  const n = (followUps ? c.approvable_follow_ups : c.approvable_first) || 0;
+  const noun = followUps ? 'follow-up' : 'first email';
+  const ask = 'Approve ' + n + ' ' + noun + (n === 1 ? '' : 's') + ' of «' + (c.name || 'this campaign') +
+    '»? They will really be sent, on schedule. ' + (followUps ? 'First emails, replies' : 'Replies, follow-ups') +
+    ' and emails held for review are left out.';
   if (!await askApp(ask, 'Approve')) return;
-  const r = await api('/api/campaigns/' + encodeURIComponent(c.id) + '/approve', {method: 'POST'});
-  if (r && r.success) showToast('Approved ' + r.approved + ' first email' + (r.approved === 1 ? '' : 's'), 'success');
+  const r = await api('/api/campaigns/' + encodeURIComponent(c.id) + (followUps ? '/approve-follow-ups' : '/approve'), {method: 'POST'});
+  if (r && r.success) showToast('Approved ' + r.approved + ' ' + noun + (r.approved === 1 ? '' : 's'), 'success');
   else showToast((r && r.message) || 'Could not reach Sellbird. Try again.', 'error');
   // Approved mail waits while sending is paused: offer the one click left, right here.
   const limits = r && r.success && r.approved ? await api('/api/limits') : null;
@@ -3370,12 +3392,14 @@ async function toggleCampaign(i, action) {
 function campaignProgress(c) {
   const rs = c.recipients || [];
   if (!rs.length) return '';
-  const count = st => rs.filter(r => st.includes(r.status)).length;
+  const unwritten = new Set(c.no_email_risky || []);
+  const count = st => rs.filter(r => st.includes(r.status) && !unwritten.has(r.id)).length;
   const parts = [
     ['Contacted', count(['contacted']), 'c-accent'],
     ['Replied', count(['replied']), 'c-active'],
     ['Interested', count(['interested', 'meeting']), 'c-good'],
     ['Waiting', count(['new', 'queued']), 'c-accent-soft'],
+    ['No email', rs.filter(r => unwritten.has(r.id)).length, 'c-idle'],
   ];
   const closed = rs.length - parts.reduce((x, p) => x + p[1], 0);
   if (closed > 0) parts.push(['Closed out', closed, 'c-idle']);
@@ -3455,7 +3479,7 @@ async function loadCampaigns() {
         '<button class="btn btn-ghost btn-sm" onclick="event.preventDefault();fbCampaign(' + i + ')">Feedback</button></div></div>' +
       '<div class="meta">' + badge(c.status) + '<span>' + pc + ' prospect' + (pc !== 1 ? 's' : '') + '</span>' +
         '<span>' + (c.sequence || []).length + ' emails</span><span>Created ' + relTime(c.created_at) + '</span></div>' +
-      campaignProgress(c) + campaignFindLine(c) + '</div></summary>' +
+      campaignProgress(c) + campaignNoEmailLine(c) + campaignFindLine(c) + '</div></summary>' +
       '<div class="sequence">' + campaignRecipients(c) + campaignFollowUpsToggle(c, i) +
       (stepsHtml || '<p class="muted" style="font-size:13px;padding-top:16px">No email steps in this campaign.</p>') + '</div></details></div>';
   });

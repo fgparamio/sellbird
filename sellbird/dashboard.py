@@ -3020,6 +3020,23 @@ async def campaign_approve(campaign_id: str):
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
 
+@app.post("/api/campaigns/{campaign_id}/approve-follow-ups")
+async def campaign_approve_follow_ups(campaign_id: str):
+    """Approve one campaign's follow-ups waiting for you, never a first email."""
+    try:
+        state = _state()
+        await state.init_db()
+        if not await state.campaign_status(campaign_id):
+            return _refuse("No such campaign.", 404)
+        steps = await state.campaign_follow_up_steps(campaign_id)
+        n = await state.approve_campaign(campaign_id, steps) if steps else 0
+        await state.log_action("campaign_approved", "user",
+                               {"campaign_id": campaign_id, "approved": n, "follow_ups": True})
+        return {"success": True, "approved": n}
+    except Exception as e:
+        return JSONResponse({"success": False, "message": str(e)}, status_code=500)
+
+
 @app.post("/api/campaigns/{campaign_id}/follow-ups")
 async def campaign_follow_ups(campaign_id: str, request: Request):
     """{"on": false} = «No follow-ups»: only the first email; its follow-ups
@@ -3654,6 +3671,9 @@ async def get_campaigns():
     committed = await _sellbird_committed_ids()
     hand_sent = await _hand_sent_ids()
     from sellbird.state import HELD_FOR_REVIEW as held_prefix
+    state = _state()
+    await state.init_db()
+    risky_unwritten = await state.risky_unwritten_by_campaign()
     for row in rows:
         try:
             row["sequence"] = json.loads(row.get("sequence_json", "[]"))
@@ -3679,6 +3699,10 @@ async def get_campaigns():
             "SELECT COUNT(*) AS n FROM outbox WHERE campaign_id = ? AND kind = 'sequence' "
             "AND step = 1 AND status = 'pending_review' AND COALESCE(error, '') NOT LIKE ?",
             (row["id"], held_prefix + "%")))[0]["n"]
+        steps = await state.campaign_follow_up_steps(row["id"])
+        row["approvable_follow_ups"] = (
+            await state.count_campaign_approvable(row["id"], steps) if steps else 0)
+        row["no_email_risky"] = risky_unwritten.get(row["id"], [])
         row["pending_follow_ups"] = (await query_db(
             "SELECT COUNT(*) AS n FROM outbox WHERE campaign_id = ? AND kind = 'sequence' "
             "AND step > 1 AND status IN ('pending_review', 'approved')", (row["id"],)))[0]["n"]
@@ -4605,8 +4629,9 @@ async def get_today():
         codes = await state.get_signal_codes()
         proposed = [c for c in codes if c.get("status") == "proposed"]
         confirmed = [c for c in codes if c.get("status") == "confirmed"]
-        pending = await state.get_outbox(status="pending_review", limit=200)
-        approved = await state.get_outbox(status="approved", limit=200)
+        # Counted, not listed: get_outbox stops at its limit.
+        pending = await state.count_outbox("pending_review")
+        approved = await state.count_outbox("approved")
         paused = await state.get_setting("sending_paused")
         counts = await state.count_prospects_by_status()
 
@@ -4626,8 +4651,8 @@ async def get_today():
             "companies": n_companies,
             "prospects": sum(counts.values()),
             "signals_confirmed": len(confirmed),
-            "outbox_pending": len(pending),
-            "outbox_approved": len(approved),
+            "outbox_pending": pending,
+            "outbox_approved": approved,
             "open_conversations": open_convos,
             "needs_human": needs_human,
             "signals_proposed": len(proposed),
@@ -4662,7 +4687,7 @@ async def get_today():
         hold = await state.current_sends_held()
         if hold:
             from sellbird.sending_mode import held_message
-            title, detail = held_message(hold, waiting=len(approved))
+            title, detail = held_message(hold, waiting=approved)
             items.append({
                 "key": "sends-held", "tone": "bad", "title": title, "detail": detail,
                 "action": "Open the log", "tab": "controls",
@@ -4793,8 +4818,8 @@ async def get_today():
         if pending:
             items.append({
                 "key": "outbox", "tone": "warn",
-                "title": (f"{len(pending)} email waiting for approval" if len(pending) == 1
-                          else f"{len(pending)} emails waiting for approval"),
+                "title": (f"{pending} email waiting for approval" if pending == 1
+                          else f"{pending} emails waiting for approval"),
                 "detail": ("Nothing sends until you approve it. Read them one at a time."
                            if _require_approval_now() else
                            "Autopilot sends the rest on its own; these wait for you. "

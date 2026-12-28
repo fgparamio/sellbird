@@ -2300,6 +2300,11 @@ class StateManager:
             await db.commit()
             return cursor.rowcount
 
+    async def count_outbox(self, status: str) -> int:
+        """Every email in that state: get_outbox stops at its limit."""
+        rows = await self._fetch("SELECT COUNT(*) AS n FROM outbox WHERE status = ?", (status,))
+        return rows[0]["n"]
+
     async def campaign_has_outbox(self, campaign_id: str) -> bool:
         """Whether any email, in any state, was ever staged for this campaign."""
         async with self._connect() as db:
@@ -2334,6 +2339,17 @@ class StateManager:
                 "updated_at = ? WHERE " + sql, (_utcnow().isoformat(), *args))
             await db.commit()
             return cursor.rowcount
+
+    async def campaign_follow_up_steps(self, campaign_id: str) -> list[int]:
+        """The follow-up steps with an email waiting for you; none on a
+        campaign set to «no follow-ups». Never pass an empty list on to
+        approve_campaign: it reads that as the first emails."""
+        if await self.campaign_no_follow_ups(campaign_id):
+            return []
+        rows = await self._fetch(
+            "SELECT DISTINCT step FROM outbox WHERE campaign_id = ? AND campaign_id != '' "
+            "AND kind = 'sequence' AND step > 1 AND status = 'pending_review'", (campaign_id,))
+        return [r["step"] for r in rows]
 
     async def count_campaign_pending_follow_ups(self, campaign_id: str) -> int:
         """A campaign's follow-ups (step 2 on) still waiting or approved."""
@@ -3280,6 +3296,14 @@ class StateManager:
             + " ORDER BY c.name, p.email LIMIT ?", (limit,))
         total = (await self._fetch("SELECT COUNT(*) AS n" + _RISKY_UNSTAGED.format("NOT")))[0]["n"]
         return rows, total
+
+    async def risky_unwritten_by_campaign(self) -> dict[str, list[str]]:
+        """risky_waiting's people, as {campaign id: their prospect ids}."""
+        out: dict[str, list[str]] = {}
+        for r in await self._fetch("SELECT c.id AS campaign_id, p.id AS prospect_id"
+                                   + _RISKY_UNSTAGED.format("NOT")):
+            out.setdefault(r["campaign_id"], []).append(r["prospect_id"])
+        return out
 
     async def campaigns_with_accepted_risky(self) -> list[Campaign]:
         """Active campaigns holding a risky person the user approved who has no email yet."""

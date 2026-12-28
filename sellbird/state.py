@@ -10,6 +10,7 @@ upgrade cleanly in place.
 """
 
 import json
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -26,6 +27,8 @@ from sellbird.models.conversation import Conversation, Message  # noqa: F401
 from sellbird.paths import PROJECT_ROOT
 from sellbird.startups import parse_funding
 
+logger = logging.getLogger(__name__)
+
 DB_PATH = PROJECT_ROOT / "data" / "sellbird.db"
 
 # How long (seconds) a connection waits on a locked database before failing.
@@ -36,6 +39,18 @@ from sellbird.storage import BUSY_TIMEOUT_SECONDS  # noqa: E402,F401 (re-exporte
 # Email statuses the Writer drafts for. Shared with the heartbeat so it only
 # chooses write_campaign when there is something the Writer will act on.
 WRITABLE_EMAIL_STATUSES = ("verified", "risky")
+
+# One writable rule for the whole pipeline (owner 2026-12-28, roadmap
+# «TibiLeads fixes found while sending» 15): decide_next_action counts with it
+# and the Writer filters by it, so a prospect the Writer would discard can
+# never be counted writable and starve the Scout. Reasons are Spanish and
+# readable: the dashboard shows them on the person. After
+# NOT_WRITABLE_MAX_SKIPS heartbeats skipped (not written for), the prospect
+# leaves 'new' as 'not_writable' with its reason, out of the pipeline's way.
+NOT_WRITABLE_SKIPS_KEY = "not_writable_skips:"
+NOT_WRITABLE_REASON_KEY = "not_writable_reason:"
+NOT_WRITABLE_MAX_SKIPS = 2
+NOT_WRITABLE_STATUS = "not_writable"
 # Email of a campaign you paused waits in the Outbox (still queued) until
 # the campaign is resumed. SQL over the outbox aliased as ``o``.
 PAUSED_CAMPAIGN_FILTER = (
@@ -1837,7 +1852,60 @@ class StateManager:
                 (_utcnow().isoformat(), prospect_id),
             )
             await db.commit()
+            if cursor.rowcount > 0:
+                # Written at last: the not-writable bookkeeping is history.
+                await self.delete_setting(NOT_WRITABLE_SKIPS_KEY + prospect_id)
+                await self.delete_setting(NOT_WRITABLE_REASON_KEY + prospect_id)
             return cursor.rowcount > 0
+
+    async def requeue_orphaned_queued(self) -> int:
+        """Verified 'queued' people in an active campaign with no email at
+        all (no pending_review, approved or sent row) go back to 'new'.
+
+        The Writer only reads 'new'; a 'queued' prospect whose staged drafts
+        were removed — or never written — stays 'queued' with no outbox row,
+        forever (owner 2026-12-28, roadmap «TibiLeads fixes found while
+        sending» 16: seven people, fixed by hand that day). Back in 'new',
+        the heartbeat's write_campaign gives them a campaign of their own.
+        A draft campaign is left alone: its staging will cover them.
+        """
+        marks = ",".join("?" for _ in WRITABLE_EMAIL_STATUSES)
+        back = 0
+        for campaign in await self.get_campaigns_by_status("active"):
+            ids = [str(i) for i in (campaign.prospect_ids or []) if str(i)]
+            if not ids:
+                continue
+            ph = ",".join("?" for _ in ids)
+            async with self._connect() as db:
+                db.row_factory = aiosqlite.Row
+                async with db.execute(
+                    f"""SELECT id FROM prospects
+                        WHERE id IN ({ph}) AND status = 'queued' AND email != ''
+                          AND email_status IN ({marks})""",
+                    (*ids, *WRITABLE_EMAIL_STATUSES),
+                ) as cursor:
+                    queued = [r["id"] for r in await cursor.fetchall()]
+                if not queued:
+                    continue
+                qh = ",".join("?" for _ in queued)
+                async with db.execute(
+                    f"""SELECT DISTINCT prospect_id FROM outbox
+                        WHERE prospect_id IN ({qh})
+                          AND status IN ('pending_review', 'approved', 'sent')""",
+                    queued,
+                ) as cursor:
+                    has_email = {r["prospect_id"] for r in await cursor.fetchall()}
+            for pid in queued:
+                if pid in has_email:
+                    continue
+                await self.update_prospect_status(pid, "new")
+                await self.delete_setting(NOT_WRITABLE_SKIPS_KEY + pid)
+                await self.delete_setting(NOT_WRITABLE_REASON_KEY + pid)
+                back += 1
+                logger.info(
+                    f"Prospect {pid} back to 'new': 'queued' in active campaign "
+                    f"'{campaign.name}' with no email at all.")
+        return back
 
     async def last_sent_to(self, prospect_id: str) -> dict:
         """Our latest sent email to this person ({} when none): its thread, inbox and subject."""
@@ -3337,17 +3405,72 @@ class StateManager:
                         return True
         return False
 
+    async def not_writable_reason(self, prospect: Prospect) -> str:
+        """Why the Writer can't draft for this prospect, or "" when it can.
+
+        The single writable rule: decide_next_action counts with it and the
+        Writer filters by it, so nobody the Writer will discard is ever
+        counted writable and the Scout keeps running. The reasons are Spanish
+        and readable: the dashboard shows them on the person.
+        """
+        if not (prospect.email
+                and (prospect.email_status or "guess") in WRITABLE_EMAIL_STATUSES):
+            return "no tiene un correo verificado o dudoso"
+        if await self.colleague_who_replied(prospect.id):
+            return "alguien de su empresa ya respondió"
+        if prospect.is_role_address and await self.named_colleague_to_write(prospect.id):
+            return "es una dirección genérica y hay una persona con nombre"
+        return ""
+
+    async def _count_not_writable_skip(self, prospect_id: str, reason: str) -> None:
+        """One heartbeat the prospect stayed 'new' only because nobody can
+        write for it. After NOT_WRITABLE_MAX_SKIPS it leaves 'new' as
+        'not_writable' with its reason, out of the pipeline's way."""
+        key = NOT_WRITABLE_SKIPS_KEY + prospect_id
+        try:
+            skips = int(await self.get_setting(key) or 0) + 1
+        except ValueError:
+            skips = 1
+        if skips >= NOT_WRITABLE_MAX_SKIPS:
+            await self.update_prospect_status(prospect_id, NOT_WRITABLE_STATUS)
+            await self.set_setting(NOT_WRITABLE_REASON_KEY + prospect_id, reason)
+            await self.delete_setting(key)
+            logger.info(
+                f"Prospect {prospect_id} left 'new' as '{NOT_WRITABLE_STATUS}': {reason}")
+        else:
+            await self.set_setting(key, str(skips))
+
     async def count_writable_prospects(self) -> int:
-        """New prospects the Writer can draft for (a deliverable email)."""
+        """New prospects the Writer can draft for, by the Writer's own rule
+        (``not_writable_reason``) — never a cheaper proxy of it.
+
+        The count used to stop at «verified email, company hasn't replied»,
+        while the Writer also dropped a role address with a named colleague
+        waiting: it was counted writable, the Writer wrote nothing, and the
+        heartbeat chose write_campaign for six days while the Scout never ran
+        (89 companies sat unsearched, owner 2026-12-28). A prospect that fails
+        the rule is skipped here once per heartbeat and parked by
+        ``_count_not_writable_skip`` after two skips, so one unwritable person
+        can never hold the pipeline.
+        """
         marks = ",".join("?" for _ in WRITABLE_EMAIL_STATUSES)
         async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
             async with db.execute(
-                f"""SELECT COUNT(*) FROM prospects p
-                    WHERE status = 'new' AND email != ''
-                      AND email_status IN ({marks}) AND NOT {_company_answered('p')}""",
+                f"""SELECT * FROM prospects p
+                    WHERE p.status = 'new' AND p.email != ''
+                      AND p.email_status IN ({marks})""",
                 WRITABLE_EMAIL_STATUSES,
             ) as cursor:
-                return (await cursor.fetchone())[0]
+                rows = await cursor.fetchall()
+        writable = 0
+        for row in rows:
+            reason = await self.not_writable_reason(self._prospect_from_row(row))
+            if reason:
+                await self._count_not_writable_skip(row["id"], reason)
+            else:
+                writable += 1
+        return writable
 
     async def count_recent_unusable_prospects(self, hours: int = 24) -> int:
         """New prospects found in the last ``hours`` that the Writer can't use."""
@@ -3826,6 +3949,9 @@ class StateManager:
 
     async def get_state_summary(self) -> dict:
         prospect_counts = await self.count_prospects_by_status()
+        # 'queued' people an active campaign forgot (their drafts were
+        # removed before staging) go back to 'new', where the Writer reads.
+        await self.requeue_orphaned_queued()
         today = date.today().isoformat()
         async with self._connect() as db:
             async with db.execute(

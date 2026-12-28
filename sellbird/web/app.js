@@ -98,6 +98,7 @@ const STATUS = {
   bounced:        ['Bounced', 'bad'],
   write_failed:   ["Couldn't write", 'bad'],
   no_tip:         ['Nothing to write about yet', 'idle'],
+  not_writable:   ['Not writable', 'idle'],
   queued:         ['Queued', 'active'],
   opted_out:      ['Opted out', 'bad'],
   // campaigns
@@ -5613,7 +5614,8 @@ function personHtml(d) {
       '<p>' + escHtml([p.title, p.company].filter(Boolean).join(', ')) + '</p>' +
       '<p class="reach">' + [p.email ? escHtml(p.email) + emailTag(p) : '', p.phone ? escHtml(p.phone) : ''].filter(Boolean).join(' · ') + '</p></div>' +
       '<div class="tags"><span class="tag' + (STAGE_TONES[stage] ? ' ' + STAGE_TONES[stage] : '') + '">' + escHtml(stageNames()[stage]) + '</span>' +
-      '<span class="tag">' + escHtml(sourceName(sourceOf(p))) + '</span>' + badge(p.status) + '</div></div>' +
+      '<span class="tag">' + escHtml(sourceName(sourceOf(p))) + '</span>' + badge(p.status) +
+      (p.not_writable_reason ? '<span class="tag">' + escHtml(p.not_writable_reason) + '</span>' : '') + '</div></div>' +
     (d.suppressed ? '<div class="banner bad">' + icon('alert') + '<div><b>Never emailed</b><p>' +
       escHtml(own(NEVER_WORDS, d.suppressed) || d.suppressed) + '. See Set up, Opt-outs and bounces.</p></div></div>' : '') +
     '<div class="secs">' +

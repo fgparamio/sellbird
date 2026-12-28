@@ -110,7 +110,7 @@ const SELLBIRD_ES = {
     // states (every screen)
     'New': 'Nuevo', 'Contacted': 'Contactado', 'Replied': 'Respondió', 'Said yes to your offer': 'Aceptó tu oferta',
     'Interested': 'Interesado', 'Meeting booked': 'Reunión fijada', 'Not interested': 'No interesado',
-    'Bounced': 'Rebotó', 'Nothing to write about yet': 'Aún sin motivo para escribir', 'Queued': 'En cola',
+    'Bounced': 'Rebotó', 'Nothing to write about yet': 'Aún sin motivo para escribir', 'Not writable': 'Sin escribir', 'Queued': 'En cola',
     'Opted out': 'Se dio de baja', 'Draft': 'Borrador', 'Active': 'Activa', 'Completed': 'Terminada',
     'Paused': 'En pausa', 'Open': 'En curso', 'Closed': 'Cerrada', 'Won': 'Ganada', 'Lost': 'Perdida',
     'Objection': 'Objeción', 'Question': 'Pregunta', 'Out of office': 'Fuera de oficina',

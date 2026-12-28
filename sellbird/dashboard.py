@@ -1438,6 +1438,11 @@ async def get_prospects():
         "WHERE action_type = 'opt_out_undone' AND json_valid(details_json)")}
     for r in rows:
         r["opt_out_undone"] = r.get("id") in undone
+    # Why the Writer can't write for them (a readable sentence, set when the
+    # prospect left 'new' as 'not_writable'); the person card shows it.
+    from sellbird.state import NOT_WRITABLE_REASON_KEY
+    for r in rows:
+        r["not_writable_reason"] = await _state().get_setting(NOT_WRITABLE_REASON_KEY + str(r.get("id") or "")) or ""
     return rows
 
 

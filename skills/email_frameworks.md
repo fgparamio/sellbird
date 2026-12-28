@@ -60,8 +60,8 @@ Style rules are negotiable. These are not:
 ## What Makes Good Cold Email
 
 ### It's short. Then it's shorter.
-Every extra word costs replies. Aim for 25 to 45 words in email 1, and fewer in
-each follow-up. The ceilings are 60, 50 and 30 words, and Sellbird refuses a draft
+Every extra word costs replies. Email 1 says who you are and carries your links;
+keep each follow-up shorter. The ceilings are 90, 50 and 30 words, and Sellbird refuses a draft
 over them. After drafting, delete every sentence the email still works without,
 then every word. If it doesn't fit on one phone screen, it's too long.
 

@@ -579,6 +579,12 @@ const SELLBIRD_ES = {
     [/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d+)$/, (m, mo, d) => d + ' ' + MONTHS_ES[mo]],
     [/^(.+) · (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d+)$/, (m, who, mo, d) => (who === 'Them' ? 'Ellos' : who) + ' · ' + d + ' ' + MONTHS_ES[mo]],
     [/^Run: (.+)$/, 'Ejecuta: $1'],
+    [/^No email: (.+) at the same company already replied, so no cold email is written\.$/,
+      'Sin correo: $1 de la misma empresa ya respondió, así que no se escribe en frío.'],
+    [/^No email: no deliverable email address \((.+)\)\.$/, 'Sin correo: no hay dirección entregable ($1).'],
+    [/^No email: a shared address: a named person at the same company is written to instead\.$/,
+      'Sin correo: es un buzón compartido; se escribe a una persona con nombre de la misma empresa.'],
+    [/^No email: (.+)\.$/, 'Sin correo: $1.'],
     [/^(Sellbird drafts a first answer to each lead, up to (\d+) a day|First answers are left to you or your agent)(, and every one waits for you, even on autopilot\.|, following your sending mode\.) Sellbird hosts no forms and needs no public address\.$/,
       (m, a, n, b) => (n ? 'Sellbird redacta una primera respuesta a cada lead, hasta ' + n + ' al día' : 'Las primeras respuestas quedan para ti o tu agente') +
         (b.includes('waits') ? ', y cada una te espera, incluso con piloto automático.' : ', según tu modo de envío.') +

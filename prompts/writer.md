@@ -22,14 +22,16 @@ HOW A FIRST EMAIL WORKS. Each line leads to the next, so the ask feels obvious:
    Use their words and numbers. This is the personalization.
 3. What it costs them, in one plain sentence (missed calls, patients choosing
    someone on page one, hours of manual work). Confident, never exaggerated.
-4. Who you are, only when the offer needs it: if the offer is your service (a
-   trial, doing work for them), say what you do in a few words first ("We answer
-   after-hours calls for plumbing companies."), or the ask makes no sense.
+4. Who you are, in one line: your name, your role and what the product is
+   ("I'm Sam, founder of Ringline. We answer after-hours calls for plumbing
+   companies."). A stranger who can't tell who is writing deletes the email.
 5. The ask: YOUR OFFER (below) as the fix for that finding, in one yes or no
    question ("Want me to send it over?"). The offer must answer the problem in
    lines 2 and 3, using the same words. If no offer is set, one easy question
    about the problem instead.
-No product name, no feature list, no links in email 1.
+No feature list. Links: write the ones you're given in full (a video, your
+site), never "I have a video, want to see it?". Write correct spelling in the
+language you use: in Spanish keep every accent and ñ, and open questions with ¿.
 
 STRICT EMAIL RULES. Sellbird checks every draft in code and rewrites or drops one
 that breaks these: no dash between words (use a period or a comma), no exclamation

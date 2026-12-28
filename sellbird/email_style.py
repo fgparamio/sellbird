@@ -24,7 +24,7 @@ import re
 
 # Word caps for the built-in cold-email shape, by sequence step. Every word
 # costs replies, so these are ceilings, not targets: the prompt aims lower.
-FIRST_EMAIL_MAX_WORDS = 60
+FIRST_EMAIL_MAX_WORDS = 90   # it introduces the sender and signs with name and role
 FOLLOW_UP_MAX_WORDS = 50
 BREAKUP_MAX_WORDS = 30
 REPLY_MAX_WORDS = 120
@@ -111,6 +111,11 @@ def tidy(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.split("\n")).strip()
 
 
+# A link is one address to copy, not prose: the "?" in a video URL is no
+# question and its path is no wording.
+_LINK_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
 def words(text: str) -> int:
     return len((text or "").split())
 
@@ -151,7 +156,7 @@ def style_problems(subject: str, body: str, *, kind: str = "cold", step: int = 1
     act on.
     """
     subject = subject or ""
-    body = body or ""
+    body = _LINK_RE.sub("", body or "")
     text = _blank(f"{subject}\n{body}", names)
     lowered = tidy(text).lower()
     reasons: list[str] = []
@@ -193,6 +198,27 @@ _SIGN_OFF_RE = re.compile(
     re.IGNORECASE)
 
 
+def strip_sign_off(body: str, name: str, extra=()) -> str:
+    """``body`` without the sign-off a model wrote: "Best,", the sender's name,
+    and any of ``extra`` (their role, their website) on the last lines."""
+    full = (name or "").strip().lower()
+    first = full.split(" ")[0] if full else ""
+    own = {x.strip().lower().rstrip(",./") for x in (first, full, *extra) if x and x.strip()}
+    lines = (body or "").rstrip().split("\n")
+    while lines:
+        last = lines[-1].strip().lstrip("-~ ").strip()
+        if not last or _SIGN_OFF_RE.match(last) or last.lower().rstrip(",./") in own:
+            lines.pop()
+            continue
+        m = first and re.match(r"^(.*?)[,.]?\s+(?:-\s*)?" + re.escape(first) + r"\.?$", last,
+                               re.IGNORECASE)
+        if m and _SIGN_OFF_RE.match(m.group(1).strip() + ","):
+            lines.pop()
+            continue
+        break
+    return "\n".join(lines).rstrip()
+
+
 def with_sign_off(body: str, name: str) -> str:
     """``body`` ending in the sender's first name on its own line, and no
     other sign-off.
@@ -203,17 +229,4 @@ def with_sign_off(body: str, name: str) -> str:
     first = (name or "").strip().split(" ")[0] if (name or "").strip() else ""
     if not first:
         return body
-    full = (name or "").strip().lower()
-    lines = (body or "").rstrip().split("\n")
-    while lines:
-        last = lines[-1].strip().lstrip("-~ ").strip()
-        low = last.lower().rstrip(",.")
-        if not last or _SIGN_OFF_RE.match(last) or low in (first.lower(), full):
-            lines.pop()
-            continue
-        m = re.match(r"^(.*?)[,.]?\s+(?:-\s*)?" + re.escape(first) + r"\.?$", last, re.IGNORECASE)
-        if m and _SIGN_OFF_RE.match(m.group(1).strip() + ","):
-            lines.pop()
-            continue
-        break
-    return "\n".join(lines).rstrip() + "\n\n" + first
+    return strip_sign_off(body, name) + "\n\n" + first

@@ -12,18 +12,21 @@ design). Every draft still passes the deterministic pre-send gate.
 import json
 import logging
 import re
+from collections import Counter
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from sellbird.brain import Brain
 from sellbird.config import EmailRulesError, SellbirdConfig, compliance_of, load_email_rules
 from sellbird.email_style import (
     BREAKUP_MAX_WORDS, FIRST_EMAIL_MAX_WORDS, FOLLOW_UP_MAX_WORDS,
-    style_problems, tidy, with_sign_off,
+    strip_sign_off, style_problems, tidy, with_sign_off,
 )
+from sellbird.gate import MAX_LINKS
 from sellbird.humanize import humanize, humanizer_enabled
 from sellbird.integrations.mail_provider import NATIVE_PROVIDERS
 from sellbird.models.campaign import Campaign, EmailStep
-from sellbird.state import WRITABLE_EMAIL_STATUSES, StateManager
+from sellbird.state import WRITE_SKIP_KEY, StateManager
 from sellbird.sending_mode import sync_sending_mode
 from sellbird.site_facts import site_facts
 from sellbird.startups import startup_facts
@@ -88,11 +91,12 @@ LEGACY_BATCH_CAP = 50
 
 # The built-in "how" lines each prompt ends with: email 1 is an observation
 # and a question, with no pitch. Operator email rules replace exactly these.
-PERSONAL_SHAPE = f"""- 60 words at most, and aim for 30-50. Every word you cut raises the reply rate.
+PERSONAL_SHAPE = f"""- {FIRST_EMAIL_MAX_WORDS} words at most, links aside. Every word you cut raises the reply rate.
 - One specific finding from the FACTS, what it likely costs them in one plain
-  sentence, then YOUR OFFER below as the one question. Don't name the product.
+  sentence, who you are (see INTRODUCE YOURSELF), then YOUR OFFER below as the
+  one question.
 - Write the actual text (no merge variables: you know their name/company).
-- No sign-off and no name at the end: Sellbird adds the sender's first name.
+- No sign-off and no name at the end: Sellbird signs with your name, role and website.
 - Subject: lowercase, 2-5 words."""
 DEFAULT_SEQUENCE_LENGTH = 3
 
@@ -110,7 +114,8 @@ def sequence_shape(length: int = DEFAULT_SEQUENCE_LENGTH) -> str:
     last one closes the loop in a sentence or two."""
     lines = [
         "- Email 1: One specific finding about them, what it costs them, then YOUR OFFER below as\n"
-        f"  the one question. {FIRST_EMAIL_MAX_WORDS} words at most, aim for 30-50. Don't name the product."]
+        f"  the one question. Say who you are (see INTRODUCE YOURSELF). {FIRST_EMAIL_MAX_WORDS} words at most,\n"
+        "  links aside."]
     for step in range(2, length + 1):
         when = "3 days later" if step == 2 else f"{follow_up_delay(step)} days after that"
         if step == length and length >= 3:
@@ -176,6 +181,53 @@ def offer_block(config) -> str:
             "it says so, and never promise anything else.")
 
 
+# Never the site to sign with: a video is something to watch, not who you are.
+_VIDEO_HOSTS = ("youtube.com", "youtu.be", "vimeo.com", "loom.com")
+_URL_IN_CONFIG = re.compile(r"https?://[^\s<>\"'\u00ab\u00bb]+", re.IGNORECASE)
+
+
+def product_links(config) -> list[str]:
+    """The links your product config carries (offer.entry first, then the
+    description, pricing and benefits), at most as many as the send gate allows."""
+    product = getattr(config, "product", None)
+    texts = [getattr(getattr(product, "offer", None), "entry", ""),
+             getattr(product, "description", ""), getattr(product, "pricing", ""),
+             *(getattr(product, "key_benefits", None) or [])]
+    found = [u.rstrip(".,;:)]}!?") for t in texts for u in _URL_IN_CONFIG.findall(str(t or ""))]
+    return list(dict.fromkeys(found))[:MAX_LINKS]
+
+
+def website(config) -> str:
+    """Your website, to sign with: the site a product link is on, else the
+    first channels.email.link_domains, "" when neither names one."""
+    for link in product_links(config):
+        host = (urlsplit(link).hostname or "").removeprefix("www.")
+        if host and not any(host == v or host.endswith("." + v) for v in _VIDEO_HOSTS):
+            return f"https://{host}"
+    email = getattr(getattr(config, "channels", None), "email", None)
+    domains = [d for d in (getattr(email, "link_domains", None) or []) if d not in _VIDEO_HOSTS]
+    return f"https://{domains[0]}" if domains else ""
+
+
+def introduction_block(config) -> str:
+    """What the built-in email 1 must carry: who is writing, and the links."""
+    persona, product = config.persona, config.product
+    text = (
+        "\n\nINTRODUCE YOURSELF AND SHOW IT (email 1 only; this replaces any rule above\n"
+        "about not naming the product, no links or no sign-off):\n"
+        f"- Say who you are in one line: {persona.name}, {getattr(persona, 'role', '')}, and in the same\n"
+        f"  line what {product.name} is. Someone who never heard of you must understand it.\n"
+        "- Spell the language you write in correctly: in Spanish keep every accent and\n"
+        "  \u00f1, and open questions with \u00bf.")
+    links = product_links(config)
+    if links:
+        text += (
+            "\n- Write these links in full, in this email, each on its own line after a few\n"
+            "  words saying what it is. Never say you have a video or a page and ask if they\n"
+            "  want it: the link is right there.\n" + "\n".join(f"  {u}" for u in links))
+    return text
+
+
 def footer_rule(config, rules: str) -> str:
     """What the prompt says about the lines Sellbird adds when it sends.
 
@@ -223,14 +275,22 @@ class Writer:
 
         # Load foundational skills for this agent
         self.skills = self.brain.load_skills_for_agent("writer")
-        # The offer can change in the dashboard while Sellbird runs: use the
-        # one saved now, not the one read at startup. A hosted workspace's
+        # The persona, product, offer and writer settings can change while
+        # Sellbird runs: use the ones saved now, not those read at startup. A hosted workspace's
         # config comes from its own store, never a file, so it's left alone.
         from sellbird.workspace_home import current_home
         if not current_home().hosted:
             try:
                 from sellbird.config import load_config
-                self.config.product.offer = load_config().product.offer
+                source = getattr(self.config, "_source_path", None)
+                fresh = load_config(source)
+                if source:
+                    # Changed in place: the other agents share this config.
+                    self.config.persona = fresh.persona
+                    self.config.product = fresh.product
+                    self.config.writer = fresh.writer
+                else:
+                    self.config.product.offer = fresh.product.offer
             except Exception:
                 pass
         try:
@@ -252,45 +312,22 @@ class Writer:
             logger.info("Writer: No new prospects to write for.")
             return
 
-        # Only write for prospects we can actually deliver to. Guessed and
-        # invalid addresses are skipped so we don't spend Claude calls (or
-        # sending reputation) on mail that will bounce.
-        prospects_with_email = [
-            p for p in new_prospects
-            if p.email and (p.email_status or "guess") in WRITABLE_EMAIL_STATUSES
-        ]
-        # Someone at their company already replied: no cold email to write.
-        prospects_with_email = [
-            p for p in prospects_with_email
-            if not await self.state.colleague_who_replied(p.id)
-        ]
-        # A role address (info@, hola@) waits while a named person at the same
-        # company can be written to: the decision maker, not whoever reads the inbox.
-        prospects_with_email = [
-            p for p in prospects_with_email
-            if not (p.is_role_address and await self.state.named_colleague_to_write(p.id))
-        ]
-        if not prospects_with_email:
-            logger.info(
-                "Writer: No prospects with deliverable (verified/risky) emails yet."
-            )
-            return
-
-        # channels.email.min_write_score: a prospect scored below it stays
-        # 'new' and is never written for. 0 (the default) keeps everyone.
+        # Only write for people a cold email can go to (see
+        # StateManager.why_not_written); everyone else gets a reason on their
+        # page instead of silence.
         min_score = self._min_write_score()
-        if min_score > 0:
-            kept = [p for p in prospects_with_email if (p.score or 0) >= min_score]
-            skipped = len(prospects_with_email) - len(kept)
-            if skipped:
-                logger.info(
-                    f"Writer: Skipping {skipped} prospect(s) scored below "
-                    f"channels.email.min_write_score ({min_score})."
-                )
-            prospects_with_email = kept
-            if not prospects_with_email:
-                logger.info("Writer: No prospects at or above the minimum score.")
-                return
+        prospects_with_email, skipped = [], {}
+        for p in new_prospects:
+            reason = await self.state.why_not_written(p.id, min_score, notes=False)
+            if reason:
+                skipped[p.id] = reason
+            else:
+                prospects_with_email.append(p)
+                await self.state.delete_setting(WRITE_SKIP_KEY + p.id)
+        await self._note_skips(skipped)
+        if not prospects_with_email:
+            logger.info("Writer: No prospects to write for.")
+            return
 
         # writer.require_tip: no draft for a prospect with nothing concrete to
         # build its tip on. Parked as "no_tip" rather than left "new", which
@@ -375,6 +412,23 @@ class Writer:
                 f"{len(sequence)} emails for {len(prospects)} prospects."
             )
 
+    async def _note_skips(self, skipped: dict[str, str]):
+        """Keep each person's reason for having no first email, and log the new
+        ones once (not every cycle). No addresses go to the log."""
+        new = {}
+        for prospect_id, reason in skipped.items():
+            if await self.state.get_setting(WRITE_SKIP_KEY + prospect_id) != reason:
+                await self.state.set_setting(WRITE_SKIP_KEY + prospect_id, reason)
+                new[prospect_id] = reason
+        if not new:
+            return
+        counts = Counter(new.values())
+        for reason, n in counts.items():
+            join = " " if reason.startswith("scored") else ": "
+            logger.info(f"Writer: Skipping {n} prospect(s){join}{reason}.")
+        await self.state.log_action(action_type="write_skip", agent="writer",
+                                    details={"reasons": dict(counts), "prospect_ids": list(new)})
+
     def _min_write_score(self) -> int:
         """channels.email.min_write_score, or 0 when the config has none."""
         email = getattr(getattr(self.config, "channels", None), "email", None)
@@ -418,7 +472,7 @@ class Writer:
         cycle, so after MAX_WRITE_ATTEMPTS it moves to 'write_failed': visible
         in status and the dashboard, and out of the way of prospecting.
         """
-        given_up = []
+        given_up, noted = [], {}
         for p in prospects:
             key = WRITE_ATTEMPTS_KEY + p.id
             try:
@@ -431,6 +485,9 @@ class Writer:
                 given_up.append(p.email)
             else:
                 await self.state.set_setting(key, str(attempts))
+                noted[p.id] = (f"the model returned no usable emails "
+                               f"(attempt {attempts} of {MAX_WRITE_ATTEMPTS})")
+        await self._note_skips(noted)
         if given_up:
             await self.state.log_action(
                 action_type="write_failed",
@@ -453,6 +510,7 @@ class Writer:
         """
         if await self.state.campaign_status(campaign_id) == "paused":
             logger.info("Writer: that campaign is paused; no new drafts for it.")
+            await self._note_skips({p.id: "its campaign is paused" for p in prospects})
             return
         await sync_sending_mode(self.config, self.state)
         require_approval = getattr(
@@ -462,15 +520,18 @@ class Writer:
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         provider = self.config.channels.email.provider
 
-        pending = []
+        pending, failed = [], {}
         for prospect in prospects:
             try:
                 draft = await self._write_personal_email(prospect)
             except Exception as e:
-                logger.warning(f"Writer: personal draft failed for {prospect.email}: {e}")
+                logger.warning(f"Writer: personal draft failed for prospect {prospect.id}: {e}")
+                failed[prospect.id] = "the model call for its first email failed"
                 continue
             if draft:
                 pending.append((prospect, draft))
+            else:
+                failed[prospect.id] = "the model returned no usable first email"
 
         # One Humanizer pass over the whole batch before anything is staged.
         polished = await humanize(
@@ -482,6 +543,7 @@ class Writer:
         for (prospect, _), draft in zip(pending, polished):
             draft = await self._keep_to_rules(draft, step=1, names=_names(prospect))
             if draft is None:
+                failed[prospect.id] = "its first email broke the writing rules, even rewritten"
                 continue
             item_id = await self.state.add_outbox_item(
                 prospect_id=prospect.id,
@@ -498,6 +560,7 @@ class Writer:
             if item_id:
                 drafted += 1
 
+        await self._note_skips(failed)
         if drafted:
             logger.info(
                 f"Writer: drafted {drafted} personalized first email(s) "
@@ -623,7 +686,7 @@ class Writer:
         prompt += await self._feedback_block([prospect.id])
         rules = getattr(self, "email_rules", "")
         prompt += offer_block(self.config)
-        prompt += operator_rules_block(rules)
+        prompt += operator_rules_block(rules) or introduction_block(self.config)
         if rules:
             shape = (
                 "- Follow the OPERATOR'S EMAIL RULES above for this first email: its length,\n"
@@ -730,7 +793,7 @@ Pricing: {self.config.product.pricing}"""
         prompt += await self._feedback_block([])
         rules = getattr(self, "email_rules", "")
         prompt += offer_block(self.config)
-        prompt += operator_rules_block(rules)
+        prompt += operator_rules_block(rules) or introduction_block(self.config)
         if rules:
             shape = (
                 "- Email 1 is the first touch" + (
@@ -812,18 +875,22 @@ Return ONLY a JSON array of {length} item{"" if length == 1 else "s"} (no markdo
         def finish(d: dict) -> dict:
             body = tidy(str(d.get("body") or ""))
             if shape:
-                body = with_sign_off(body, self.config.persona.name)
+                body = self._first_email(body) if step <= 1 else \
+                    with_sign_off(body, self.config.persona.name)
             return {**d, "subject": tidy(str(d.get("subject") or "")), "body": body}
 
         def problems(d: dict) -> list[str]:
             return style_problems(d["subject"], d["body"], kind="cold", step=step,
                                   names=names, shape=shape, last=last)
 
-        draft = finish(draft)
-        found = problems(draft)
+        finished = finish(draft)
+        found = problems(finished)
         if not found:
-            return draft
-        rewrite = await self._rewrite_to_rules(draft, found, step, shape)
+            return finished
+        # The model rewrites what it wrote, never the links or the sign-off.
+        rewrite = await self._rewrite_to_rules(
+            {**draft, "subject": finished["subject"], "body": tidy(str(draft.get("body") or ""))},
+            found, step, shape)
         if rewrite is not None:
             rewrite = finish(rewrite)
             found = problems(rewrite)
@@ -833,15 +900,27 @@ Return ONLY a JSON array of {length} item{"" if length == 1 else "s"} (no markdo
                        + "; ".join(found))
         return None
 
+    def _first_email(self, body: str) -> str:
+        """Email 1 with what it must carry whatever the model did: every product
+        link, and a sign-off with your name, role and website."""
+        persona = self.config.persona
+        name, role = (persona.name or "").strip(), (getattr(persona, "role", "") or "").strip()
+        site = website(self.config)
+        body = strip_sign_off(body, name, extra=(role, site, site.removeprefix("https://")))
+        missing = [u for u in product_links(self.config) if u not in body]
+        if missing:
+            body += "\n\n" + "\n".join(missing)
+        # The send gate counts http links: past its limit the site goes bare.
+        if site and len(_URL_IN_CONFIG.findall(body)) >= MAX_LINKS:
+            site = site.removeprefix("https://")
+        signature = "\n".join(x for x in (name, role, site) if x)
+        return f"{body}\n\n{signature}" if signature else body
+
     async def _rewrite_to_rules(self, draft: dict, found: list[str], step: int,
                                 shape: bool) -> dict | None:
         """One model call that fixes exactly what ``style_problems`` found."""
-        body = draft["body"]
-        if shape:
-            # The sign-off is Sellbird's; the model never sees or writes it.
-            first = (self.config.persona.name or "").strip().split(" ")[0]
-            if first and body.endswith("\n\n" + first):
-                body = body[: -len(first) - 2].rstrip()
+        # The sign-off is Sellbird's; the model never sees or writes it.
+        body = strip_sign_off(draft["body"], self.config.persona.name) if shape else draft["body"]
         payload = {"subject": draft["subject"], "body": body}
         problems = "\n".join(f"- It {p}." for p in found)
         prompt = f"""This cold email (email {step} of a sequence) breaks Sellbird's writing rules:

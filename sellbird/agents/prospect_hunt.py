@@ -20,8 +20,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Callable
+
+from bs4 import BeautifulSoup
 
 from sellbird.untrusted import UNTRUSTED_RULE, fence
 
@@ -35,6 +38,29 @@ JUDGE_BATCH = 8
 SOURCE = "prospect_hunt"
 
 
+def places(text: str) -> str:
+    """The country field as typed, which may list several: "España, México"
+    reads as "any one of: España, México", so no company has to be in all."""
+    names = [p.strip() for p in re.split(r"[,;\n]+", text or "") if p.strip()]
+    if len(names) > 1:
+        return "any one of: " + ", ".join(names)
+    name = names[0] if names else ""
+    if re.search(r" (?:y|e|and|or|o) ", name):   # "España y Latinoamérica"
+        return f"any part of: {name}"
+    return name
+
+
+def page_text(html: str) -> str:
+    """The first words a visitor reads, for a site with no description: a judge
+    given only a name rejects the company."""
+    if not html:
+        return ""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "noscript", "svg"]):
+        tag.decompose()
+    return " ".join(soup.get_text(" ").split())[:500]
+
+
 @dataclass
 class HuntReport:
     wanted: int
@@ -42,6 +68,7 @@ class HuntReport:
     prospect_ids: list = field(default_factory=list)
     checked: int = 0
     rejected: list = field(default_factory=list)      # {domain, by, why}
+    skipped: list = field(default_factory=list)       # {domain, why}: never judged
     queries: list = field(default_factory=list)
     audience: str = ""
     rounds: int = 0
@@ -62,7 +89,7 @@ class ProspectHunt:
         if campaign is None:
             report.stopped = "failed"
             return report
-        ask = {"language": language, "country": country, "description": description}
+        ask = {"language": language, "country": places(country), "description": description}
         seen: set[str] = set()
 
         def tell(phase: str):
@@ -81,7 +108,7 @@ class ProspectHunt:
             queries = [q for q in plan["queries"] if q not in report.queries][:QUERIES_PER_ROUND]
             report.queries += queries
             tell("searching")
-            companies = await self._search(queries, seen)
+            companies = await self._search(queries, seen, report)
             report.checked += len(companies)
             tell("judging")
             accepted = await self._judge(companies, report.audience, ask, report)
@@ -90,7 +117,10 @@ class ProspectHunt:
                 if report.found >= count:
                     break
                 pid = await self._take_one(company)
-                if pid:
+                if not pid:
+                    self._reject(report, company["domain"], "contact",
+                                 "no new person there with a verified address")
+                else:
                     report.prospect_ids.append(pid)
                     report.found += 1
                     tell("adding")
@@ -102,8 +132,22 @@ class ProspectHunt:
                                              status="draft")
             await self.state.log_action("prospects_found", "prospect_hunt", {
                 "campaign_id": campaign.id, "found": report.found, "wanted": count})
+        await self.state.log_action("prospects_search", "prospect_hunt", {
+            "campaign_id": campaign.id, "found": report.found, "checked": report.checked,
+            "country": ask["country"], "queries": report.queries,
+            "rejected": report.rejected[-100:], "skipped": report.skipped[-100:]})
         tell("finished")
         return report
+
+    @staticmethod
+    def _reject(report: HuntReport, domain: str, by: str, why: str):
+        report.rejected.append({"domain": domain, "by": by, "why": why})
+        logger.info(f"Find prospects: {domain} rejected ({by}): {why}")
+
+    @staticmethod
+    def _skip(report: HuntReport, domain: str, why: str):
+        report.skipped.append({"domain": domain, "why": why})
+        logger.info(f"Find prospects: {domain} left out: {why}")
 
     async def _campaign(self, campaign_id: str):
         for status in ("draft", "active", "paused"):
@@ -123,7 +167,7 @@ Campaign: {campaign.name}
 Its first email (what is offered):
 {offer}
 
-Wanted: companies in {ask['country'] or 'any country'}, whose customers are served in {ask['language'] or 'any language'}.
+Wanted: companies in {ask['country'] or 'any country'} (spread the searches across the places), whose customers are served in {ask['language'] or 'any language'}.
 The user's description of the companies to find: {ask['description'] or '(none)'}
 
 Searches already run (do not repeat them): {json.dumps(report.queries, ensure_ascii=False)}
@@ -142,21 +186,31 @@ Answer as {{"audience": "...", "queries": ["...", "..."]}}."""
             return None
         return {"audience": str(out.get("audience") or "")[:500], "queries": queries}
 
-    async def _search(self, queries: list[str], seen: set[str]) -> list[dict]:
+    async def _search(self, queries: list[str], seen: set[str], report: HuntReport) -> list[dict]:
         s = self.scout
         s._queries_this_cycle = 0
         companies = []
         for q in queries:
-            for url, _ in await s._web_search(q):
+            results = await s._web_search(q)
+            if not results:
+                self._skip(report, q, "the search returned nothing")
+            for url, _ in results:
                 domain = (s._extract_domain(url) or "").lower()
                 if not domain or domain in seen:
                     continue
                 seen.add(domain)
-                if not s._is_candidate_domain(domain) or s._do_not_contact_entry(domain):
+                if s._do_not_contact_entry(domain):
+                    self._skip(report, domain, "on your never-email list")
+                    continue
+                if not s._is_candidate_domain(domain):
+                    self._skip(report, domain, "not a company site (a directory, network or news site)")
                     continue
                 if await self.state.company_exists(domain):
-                    continue    # already known: maybe already written to
+                    self._skip(report, domain, "already in Companies")  # maybe already written to
+                    continue
                 info = await s._scrape_company_info(domain)
+                if not info.get("description"):
+                    info["description"] = page_text(info.get("_homepage_html", ""))
                 info.update(domain=domain, source_url=url)
                 companies.append(info)
         return companies
@@ -177,9 +231,9 @@ When the evidence is unclear, reject.""")
             for c in batch:
                 d = c["domain"]
                 for by, verdicts in (("fit", fit), ("market", market)):
-                    ok, why = verdicts.get(d, (False, "no verdict"))
+                    ok, why = verdicts.get(d, (False, "the judge gave no verdict"))
                     if not ok:
-                        report.rejected.append({"domain": d, "by": by, "why": why})
+                        self._reject(report, d, by, why)
                         break
                 else:
                     accepted.append(c)
@@ -198,6 +252,8 @@ Companies:
 
 Answer as a list: [{{"domain": "...", "ok": true or false, "why": "a few words"}}], one per company."""
         out = await self.brain.think_json(prompt, agent="prospect_hunt", task=task)
+        if isinstance(out, dict):    # the list, wrapped in an object
+            out = next((v for v in out.values() if isinstance(v, list)), [out])
         verdicts = {}
         for v in out if isinstance(out, list) else []:
             if isinstance(v, dict) and v.get("domain"):

@@ -83,6 +83,8 @@ MEETING_BOOKED = "meeting booked"
 # Setting set (to their name) when someone's reply stops their company.
 # An out-of-office or a "wrong person" doesn't set it.
 COMPANY_STOP_KEY = "company_stop:"
+# The Writer's note on why it last left someone without a first email.
+WRITE_SKIP_KEY = "write_skip:"
 # Shared mailbox providers: two people on one aren't colleagues.
 FREE_MAIL_DOMAINS = frozenset({
     "gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "hotmail.com",
@@ -1669,6 +1671,7 @@ class StateManager:
                 thread = []
             c["thread"] = thread if isinstance(thread, list) else []
         return {"person": person, "emails": emails, "conversations": conversations, "texts": texts,
+                "why_no_email": await self.why_not_written(prospect_id),
                 "consents": consents, "stage_events": stages, "meetings": meetings,
                 "phone_blocked": blocked[0]["reason"] if blocked else "",
                 "suppressed": await self.is_suppressed(person.get("email") or "") or ""}
@@ -2559,6 +2562,37 @@ class StateManager:
             await db.commit()
             return cursor.rowcount > 0
 
+
+    async def why_not_written(self, prospect_id: str, min_score: int = 0,
+                              notes: bool = True) -> str:
+        """Why this person has no first email, or "" when they have one or one
+        is on its way. What the database says now wins over the Writer's note
+        of a failed draft, which ``notes=False`` leaves out (it blocks nothing)."""
+        person = await self.get_prospect(prospect_id)
+        if person is None or person.status not in ("new", "queued", "no_tip", "write_failed"):
+            return ""
+        async with self._connect() as db:
+            async with db.execute("SELECT 1 FROM outbox WHERE prospect_id = ? LIMIT 1",
+                                  (prospect_id,)) as cursor:
+                if await cursor.fetchone():
+                    return ""
+        if person.status == "no_tip":
+            return "nothing concrete to build a tip on (writer.require_tip)"
+        if person.status == "write_failed":
+            return "no usable draft after several attempts"
+        verdict = person.email_status or "guess"
+        if not person.email or (verdict not in WRITABLE_EMAIL_STATUSES):
+            return f"no deliverable email address ({verdict if person.email else 'none'})"
+        who = await self.colleague_who_replied(prospect_id)
+        if who:
+            # The reason is logged: a reply from an unnamed inbox keeps its address out.
+            who = "someone" if "@" in who else who
+            return f"{who} at the same company already replied, so no cold email is written"
+        if person.is_role_address and await self.named_colleague_to_write(prospect_id):
+            return "a shared address: a named person at the same company is written to instead"
+        if min_score > 0 and (person.score or 0) < min_score:
+            return f"scored below channels.email.min_write_score ({min_score})"
+        return await self.get_setting(WRITE_SKIP_KEY + prospect_id) if notes else ""
 
     async def colleague_who_replied(self, prospect_id: str) -> str | None:
         """The name of someone at this prospect's company who has replied,

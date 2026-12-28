@@ -309,4 +309,4 @@ async def test_inbox_sequence_with_company_only_is_kept():
     ]
     out = await sequence_writer(steps)._write_sequence([inbox(industry="Roofing")])
     # Sellbird signs it with the persona's first name.
-    assert [s.body for s in out] == ["Hi there, who answers at {{company}}?\n\nS"]
+    assert [s.body for s in out] == ["Hi there, who answers at {{company}}?\n\nS\nR"]
